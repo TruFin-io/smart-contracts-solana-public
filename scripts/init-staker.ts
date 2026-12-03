@@ -25,7 +25,7 @@ anchor.setProvider(provider);
 
 
 // A script to initialize the Staker contract
-// usage: yarn init-staker
+// usage: just init-staker
 async function main() {
   // derive PDAs
   const [accessPDA] = PublicKey.findProgramAddressSync([Buffer.from("access")], staker_program_id);

@@ -30,7 +30,7 @@ anchor.setProvider(provider);
 console.log("manager:", manager_keypair.publicKey.toBase58());
 
 // A script to update the metadata for the TruSOL token
-// usage: yarn update-trusol-metadata
+// usage: just update-trusol-metadata
 async function main() {
 
   // get the update pool token metadata instruction

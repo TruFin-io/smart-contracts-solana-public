@@ -26,7 +26,7 @@ const provider = new AnchorProvider(
 anchor.setProvider(provider);
 
 // A script to cleanup removed validator entries from the stake pool
-// usage: yarn cleanup-validators
+// usage: just cleanup-validators
 async function main() {
 
   // load the keypair of the account that will sign the transaction. It doesn't need to be the owner.

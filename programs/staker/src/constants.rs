@@ -1,10 +1,10 @@
-use anchor_lang::prelude::Pubkey;
+use anchor_lang::prelude::{pubkey, Pubkey};
 
-// Stake Pool program ID (SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy)
-pub const STAKE_POOL_PROGRAM_ID: Pubkey = Pubkey::new_from_array([
-    6, 129, 78, 212, 202, 246, 138, 23, 70, 114, 253, 172, 134, 3, 26, 99, 232, 78, 161, 94, 250,
-    29, 68, 183, 34, 147, 246, 219, 219, 0, 22, 80,
-]);
+// The Stake Pool program the staker calls. The devnet stake pool runs under its own deployment of it.
+#[cfg(feature = "devnet")]
+pub const STAKE_POOL_PROGRAM_ID: Pubkey = pubkey!("5d33x6gSAps926kRDBuM4DwXXZq3sJrVU9tsH5ReTXpE");
+#[cfg(not(feature = "devnet"))]
+pub const STAKE_POOL_PROGRAM_ID: Pubkey = pubkey!("SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy");
 
 pub const ANCHOR_DISCRIMINATOR: usize = 8;
 

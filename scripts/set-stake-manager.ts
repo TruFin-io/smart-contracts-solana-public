@@ -25,7 +25,7 @@ anchor.setProvider(provider);
 
 // A script to set the stake manager authority of the staker program.
 // This is the account able to increase and decrease validator stake.
-// usage: yarn set-stake-manager <old_stake_manager> <new_stake_manager>
+// usage: just set-stake-manager <old_stake_manager> <new_stake_manager>
 async function main() {
 
   // parse arguments
@@ -33,13 +33,13 @@ async function main() {
 
   const old_stake_manager = args.length === 2 && new PublicKey(args[0]);
   if (!old_stake_manager) {
-    console.error("Usage: yarn set-stake-manager <old_stake_manager> <new_stake_manager>");
+    console.error("Usage: just set-stake-manager <old_stake_manager> <new_stake_manager>");
     process.exit(1);
   }
 
   const new_stake_manager = args.length === 2 && new PublicKey(args[1]);
   if (!new_stake_manager) {
-    console.error("Usage: yarn set-stake-manager <old_stake_manager> <new_stake_manager>");
+    console.error("Usage: just set-stake-manager <old_stake_manager> <new_stake_manager>");
     process.exit(1);
   }
 

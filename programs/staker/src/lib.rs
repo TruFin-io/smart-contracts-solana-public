@@ -1,3 +1,4 @@
+pub mod checks;
 pub mod constants;
 pub mod error;
 pub mod instructions;
@@ -131,6 +132,9 @@ pub mod staker {
     /// PDA derived from this seed, and SPL creates it with `Allocate`/`Assign`, which tolerates a
     /// pre-funded address. Pass a fresh (e.g. random) seed each call so the address is never
     /// fixed: a poisoned address is simply abandoned by choosing a different seed.
+    ///
+    /// Rejects a validator whose pool stake is deactivating or inactive
+    /// (`ValidatorStakeNotActive`).
     pub fn deposit_to_specific_validator(
         ctx: Context<DepositToSpecificValidator>,
         amount: u64,
@@ -154,6 +158,9 @@ pub mod staker {
     ///
     /// `ephemeral_seed`: SPL ephemeral stake seed. Pass a fresh (e.g. random) seed each call so
     /// the pool-global ephemeral PDA is never fixed and a poisoned address can be routed around.
+    ///
+    /// Rejects a validator whose pool stake is deactivating or inactive
+    /// (`ValidatorStakeNotActive`).
     pub fn increase_validator_stake(
         ctx: Context<IncreaseValidatorStake>,
         amount: u64,

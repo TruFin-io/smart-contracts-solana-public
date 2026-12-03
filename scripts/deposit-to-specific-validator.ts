@@ -4,7 +4,13 @@ import { Account, createAssociatedTokenAccountInstruction, getAccount, getAssoci
 import { Keypair, LAMPORTS_PER_SOL, PublicKey, Transaction, TransactionInstruction } from "@solana/web3.js";
 import * as fs from "fs";
 import * as os from "os";
-import { getStakePool, getValidatorStakeInfo, randomStakeSeed, transientStakeSeedFor } from "../tests/helpers";
+import {
+  depositToValidatorSeed,
+  findValidatorStakeAccount,
+  getStakePool,
+  randomStakeSeed,
+  recordedValidatorSeed,
+} from "../tests/helpers";
 import { getConnection, getStakePoolProgramId, getStakerProgramId, getStakePoolAccount } from "./utils";
 
 // Get the Solana connection
@@ -26,8 +32,8 @@ anchor.setProvider(provider);
 
 
 // A script to deposit SOL into a stake account of a specific validator
-// usage: yarn deposit-to-specific-validator <user_name> <validator> <amount>
-//   e.g. yarn deposit-to-specific-validator carlo FwR3PbjS5iyqzLiLugrBqKSa5EKZ4vK9SKs7eQXtT59f 1
+// usage: just deposit-to-specific-validator <user_name> <validator> <amount>
+//   e.g. just deposit-to-specific-validator carlo FwR3PbjS5iyqzLiLugrBqKSa5EKZ4vK9SKs7eQXtT59f 1
 // Args:
 // <user_name> : name of the user json keypair file in the user home dir (e.g. ~/.config/solana/carlo.json)
 // <amount> : the amount of SOL to deposit
@@ -38,19 +44,19 @@ async function main() {
 
   const username = args.length === 3 && args[0];
   if (!username) {
-    console.error("Usage: yarn deposit-to-specific-validator <user_name> <validator> <amount>");
+    console.error("Usage: just deposit-to-specific-validator <user_name> <validator> <amount>");
     process.exit(1);
   }
 
   const validatorVoteAccount = args.length === 3 && new PublicKey(args[1]);
   if (!validatorVoteAccount) {
-    console.error("Usage: yarn deposit-to-specific-validator <user_name> <validator> <amount>");
+    console.error("Usage: just deposit-to-specific-validator <user_name> <validator> <amount>");
     process.exit(1);
   }
 
   const depositAmount = args.length === 3 && new BN(Number(args[2]) * LAMPORTS_PER_SOL);
   if (!depositAmount) {
-    console.error("Usage: yarn deposit-to-specific-validator <user_name> <validator> <amount>");
+    console.error("Usage: just deposit-to-specific-validator <user_name> <validator> <amount>");
     process.exit(1);
   }
 
@@ -65,7 +71,7 @@ async function main() {
   );
 
 
-  console.log(`User ${user.publicKey} depositing ${Number(args[1])} SOL to validator ${validatorVoteAccount} ...`);
+  console.log(`User ${user.publicKey} depositing ${Number(args[2])} SOL to validator ${validatorVoteAccount} ...`);
 
   // Load the program deployed at the specified address
   const program = await Program.at(staker_program_id, provider);
@@ -110,9 +116,17 @@ async function main() {
   console.log("userWhitelist PDA: ", userWhitelistPDA.toBase58());
 
   // derive the transient stake account PDA. The seed must be the one recorded in the validator
-  // list while transient stake is in flight, and a fresh random seed otherwise.
-  const validatorInfo = await getValidatorStakeInfo(connection, stakePool.validatorList, validatorVoteAccount);
-  const transientStakeSeed = transientStakeSeedFor(validatorInfo);
+  // list while transient stake is in flight and not yet mergeable, and a fresh random seed
+  // otherwise. A transient from an earlier epoch that a `no_merge` pool update left unmerged is
+  // merged first by an UpdateValidatorListBalance prepended to the deposit (see
+  // depositToValidatorSeed).
+  const { transientStakeSeed, prepend, info: validatorInfo } = await depositToValidatorSeed(
+    connection, validatorVoteAccount, stake_pool_account, poolWithdrawAuthority, stakePool.validatorList,
+    stakePool.reserveStake, stake_pool_program_id
+  );
+  if (prepend.length > 0) {
+    console.log("merging the transient stake left over from an earlier epoch before the deposit");
+  }
   const [transientStakeAccount] = PublicKey.findProgramAddressSync(
     [
       Buffer.from("transient"),
@@ -136,13 +150,9 @@ async function main() {
     stake_pool_program_id
   );
 
-  // derive the validator stake account PDA
-  const [validatorStakeAccount] = PublicKey.findProgramAddressSync(
-    [
-      validatorVoteAccount.toBuffer(),
-      stake_pool_account.toBuffer(),
-    ],
-    stake_pool_program_id
+  // derive the validator stake account PDA from the validator seed recorded in the list
+  const validatorStakeAccount = findValidatorStakeAccount(
+    validatorVoteAccount, stake_pool_account, recordedValidatorSeed(validatorInfo), stake_pool_program_id
   );
 
   // deposit to specific validator instruction
@@ -171,7 +181,7 @@ async function main() {
     console.log("adding instruction to create the associated token account");
     transaction.add(createAccountIx);
   }
-  transaction.add(depositIx);
+  transaction.add(...prepend, depositIx);
 
   const txHash = await provider.sendAndConfirm(transaction, [user]);
   console.log("DepositToSpecificValidator tx hash:", txHash);

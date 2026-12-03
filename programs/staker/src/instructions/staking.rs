@@ -1,13 +1,16 @@
-use crate::{constants::STAKE_POOL_PROGRAM_ID, error::ErrorCode, state::*, ANCHOR_DISCRIMINATOR};
+use crate::{
+    checks::require_validator_stake_active, constants::STAKE_POOL_PROGRAM_ID, error::ErrorCode,
+    state::*, ANCHOR_DISCRIMINATOR,
+};
 use anchor_lang::{
     prelude::*,
     solana_program::{
         instruction::Instruction,
-        program::invoke_signed,
-        stake,
+        program::{invoke, invoke_signed},
         sysvar::{clock, stake_history},
     },
 };
+use solana_stake_interface as stake;
 
 use anchor_spl::token::spl_token::ID as TOKEN_PROGRAM_ID;
 
@@ -72,6 +75,11 @@ pub struct Deposit<'info> {
     #[account(address = TOKEN_PROGRAM_ID)]
     pub token_program: AccountInfo<'info>,
 
+    /// CHECK: Validator list account; the Stake Pool's `UpdateStakePoolBalance` checks that it is
+    /// the stake pool's validator list
+    #[account(mut)]
+    pub validator_list: AccountInfo<'info>,
+
     /// CHECK: Stake Pool program
     #[account(address = STAKE_POOL_PROGRAM_ID)]
     pub stake_pool_program: AccountInfo<'info>,
@@ -79,9 +87,65 @@ pub struct Deposit<'info> {
     pub system_program: Program<'info, System>,
 }
 
+/// CPIs the permissionless `UpdateStakePoolBalance`, so that the `DepositSol` that follows prices
+/// the deposit from a fresh pool total. Without it, lamports credited to the reserve outside
+/// `DepositSol` (a plain transfer, such as the one `add_validator` makes to fund the new validator
+/// stake) are left out of `total_lamports` until the next pool update, and a deposit in that
+/// window mints at a stale price and captures part of them. Mid-epoch the update only folds that
+/// delta into `total_lamports` and mints the epoch fee on it. It fails unless every validator list
+/// entry is updated for the current epoch, which `DepositSol` requires anyway.
+fn update_stake_pool_balance<'info>(
+    stake_pool: &AccountInfo<'info>,
+    withdraw_authority: &AccountInfo<'info>,
+    validator_list: &AccountInfo<'info>,
+    pool_reserve: &AccountInfo<'info>,
+    fee_token_account: &AccountInfo<'info>,
+    pool_mint: &AccountInfo<'info>,
+    token_program: &AccountInfo<'info>,
+) -> Result<()> {
+    let update_stake_pool_balance_ix = Instruction {
+        program_id: STAKE_POOL_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(stake_pool.key(), false), // Stake pool
+            AccountMeta::new_readonly(withdraw_authority.key(), false), // Withdraw authority PDA
+            AccountMeta::new(validator_list.key(), false), // Validator list
+            AccountMeta::new_readonly(pool_reserve.key(), false), // Reserve stake account
+            AccountMeta::new(fee_token_account.key(), false), // Account to receive the epoch fee
+            AccountMeta::new(pool_mint.key(), false),  // Pool token mint account
+            AccountMeta::new_readonly(token_program.key(), false), // Token program
+        ],
+        data: vec![7], // Instruction index for UpdateStakePoolBalance
+    };
+
+    invoke(
+        &update_stake_pool_balance_ix,
+        &[
+            stake_pool.clone(),
+            withdraw_authority.clone(),
+            validator_list.clone(),
+            pool_reserve.clone(),
+            fee_token_account.clone(),
+            pool_mint.clone(),
+            token_program.clone(),
+        ],
+    )?;
+    Ok(())
+}
+
 /// Processes the `Deposit` instruction
 pub fn process_deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
     let accounts = &ctx.accounts;
+
+    // price the deposit from a fresh pool total
+    update_stake_pool_balance(
+        &accounts.stake_pool,
+        &accounts.withdraw_authority,
+        &accounts.validator_list,
+        &accounts.pool_reserve,
+        &accounts.fee_token_account,
+        &accounts.pool_mint,
+        &accounts.token_program,
+    )?;
 
     // derive the deposit authority PDA from the staker program
     let (deposit_authority_pda, deposit_authority_bump) =
@@ -259,10 +323,20 @@ pub struct DepositToSpecificValidator<'info> {
 /// consequence, a user adding transient stake can briefly delay the stake manager's
 /// rebalancing (stake *decrease*) on that validator for an epoch. This is an accepted,
 /// self-healing trade-off under the permissioned/whitelisted model, not a vulnerability —
-/// no user funds are at risk, no other user's deposit/withdraw path is affected, the actor
-/// bears a real recurring cost (SOL + stake-account rent) and can be removed via whitelist
-/// revocation, and the condition clears as epoch maintenance proceeds. See the
-/// "Stake Management Bot" notes in the README.
+/// no user funds are at risk, the actor bears a real recurring cost (SOL + stake-account rent)
+/// and can be removed via whitelist revocation, and the condition clears as epoch maintenance
+/// proceeds.
+///
+/// Transient stake can still get in other users' way in two cases, neither of which puts funds
+/// at risk: while an outsider's `no_merge` pool update leaves a transient from an earlier epoch
+/// unmerged, deposits to that validator fail until a merge-mode `UpdateValidatorListBalance`
+/// for it, which anyone can send again within the epoch, merges it (at the latest, the next
+/// epoch's update does); and a transient on a
+/// validator whose stake has been deactivated can never merge, so merge-mode pool updates fail
+/// on it, stalling deposits and `WithdrawStake` for everyone until the validator is updated with
+/// `no_merge`. This instruction therefore rejects a validator stake that is deactivating or
+/// inactive (`ValidatorStakeNotActive`). See the "Pool Maintenance Bot" and "Stake Management
+/// Bot" notes in the README.
 ///
 /// `transient_stake_seed` is the caller-supplied SPL transient stake seed. SPL requires the seed
 /// recorded in the validator list while transient stake is in flight, and otherwise allocates a
@@ -281,9 +355,22 @@ pub fn process_deposit_to_specific_validator(
 ) -> Result<()> {
     let accounts = &ctx.accounts;
 
+    require_validator_stake_active(&accounts.validator_stake_account)?;
+
     // derive the deposit authority PDA from the staker program
     let (deposit_authority_pda, deposit_authority_bump) =
         Pubkey::find_program_address(&[b"deposit"], ctx.program_id);
+
+    // price the deposit from a fresh pool total
+    update_stake_pool_balance(
+        &accounts.stake_pool,
+        &accounts.withdraw_authority,
+        &accounts.validator_list,
+        &accounts.pool_reserve,
+        &accounts.fee_token_account,
+        &accounts.pool_mint,
+        &accounts.token_program,
+    )?;
 
     let rent = Rent::get()?.minimum_balance(stake::state::StakeStateV2::size_of());
     let total_amount = amount + rent;

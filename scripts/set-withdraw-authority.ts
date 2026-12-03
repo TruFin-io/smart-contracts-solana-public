@@ -40,7 +40,7 @@ const provider = new AnchorProvider(connection, new Wallet(owner_keypair), {
 anchor.setProvider(provider);
 
 // A script to set a withdraw authority for the staker. At the moment, it will set it to the current withdraw authority.
-// usage: yarn set-withdraw-authority
+// usage: just set-withdraw-authority
 async function main() {
 
   // derive the withdraw authority (PDA)

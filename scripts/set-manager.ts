@@ -26,14 +26,14 @@ anchor.setProvider(provider);
 
 // A script to set the manager of the stake pool program.
 // This is the account able to set the pool fees and the token account that receives the fees every epoch.
-// usage: yarn set-manager <new_manager_name>
+// usage: just set-manager <new_manager_name>
 async function main() {
 
   // parse arguments
   const args = process.argv.slice(2);
   const new_manager_name = args[0];
   if (!new_manager_name) {
-    console.error("Usage: yarn set-manager <new_manager_name>");
+    console.error("Usage: just set-manager <new_manager_name>");
     process.exit(1);
   }
 

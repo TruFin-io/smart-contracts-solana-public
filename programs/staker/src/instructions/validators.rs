@@ -1,15 +1,17 @@
 use crate::{
-    constants::MINIMUM_ACTIVE_STAKE, constants::STAKE_POOL_PROGRAM_ID, error::ErrorCode, state::*,
+    checks::require_validator_stake_active, constants::MINIMUM_ACTIVE_STAKE,
+    constants::STAKE_POOL_PROGRAM_ID, error::ErrorCode, state::*,
 };
 use anchor_lang::{
     prelude::*,
     solana_program::{
         instruction::Instruction,
         program::{invoke, invoke_signed},
-        stake, system_instruction,
+        system_instruction,
         sysvar::{clock, rent, stake_history},
     },
 };
+use solana_stake_interface as stake;
 
 #[derive(Accounts)]
 #[event_cpi]
@@ -346,6 +348,9 @@ pub struct IncreaseValidatorStake<'info> {
 /// `transient_stake_seed` and `ephemeral_stake_seed` are caller-supplied so that neither PDA is
 /// pinned to a fixed address an outsider could poison (see `deposit_to_specific_validator` in
 /// `lib.rs` for the seed rules).
+///
+/// Rejects a validator stake that is deactivating or inactive (`ValidatorStakeNotActive`); see
+/// `require_validator_stake_active`.
 pub fn process_increase_validator_stake(
     ctx: Context<IncreaseValidatorStake>,
     amount: u64,
@@ -353,6 +358,10 @@ pub fn process_increase_validator_stake(
     ephemeral_stake_seed: u64,
 ) -> Result<()> {
     let accounts = &ctx.accounts;
+
+    // a transient created on a deactivated validator stake can never merge and would stall the
+    // pool's epoch update (see `require_validator_stake_active`)
+    require_validator_stake_active(&accounts.validator_stake_account)?;
 
     let instruction_data = {
         let mut data = vec![19]; // index for IncreaseAdditionalValidatorStake

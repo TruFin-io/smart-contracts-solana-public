@@ -12,13 +12,13 @@ const connection = getConnection();
 const stake_pool_account = new PublicKey(getStakePoolAccount());
 
 // A script to fetch the max amount of SOL a user can withdraw based on his TruSOL balance and current share price.
-// usage: yarn fetch-max-withdraw <user_name>
+// usage: just fetch-max-withdraw <user_name>
 async function main() {
 
   const args = process.argv.slice(2);
   const username = args.length === 1 && args[0];
   if (!username) {
-    console.error("Usage: yarn fetch-max-withdraw <user_name>");
+    console.error("Usage: just fetch-max-withdraw <user_name>");
     process.exit(1);
   }
 

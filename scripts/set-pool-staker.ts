@@ -27,7 +27,7 @@ anchor.setProvider(provider);
 
 // A script to set the Pool "staker" authority to be the "staker" PDA of the Staker contract.
 // This is needed to allow the Staker program to manage the pool validators and validators' stake.
-// usage: yarn set-pool-staker
+// usage: just set-pool-staker
 async function main() {
 
   const PROJECT_DIR = process.cwd();
