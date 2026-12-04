@@ -19,15 +19,15 @@ const provider = new AnchorProvider(connection, new Wallet(owner_keypair), { com
 anchor.setProvider(provider);
 
 
-// A script to remove a new agent
-// usage: yarn remove-agent <agent_address>
+// A script to remove an agent
+// usage: just remove-agent <agent_address>
 async function main() {
 
   // parse argumets
   const args = process.argv.slice(2);
   const agent = args.length === 1 && new PublicKey(args[0])
   if (!agent) {
-    console.error("Usage: yarn remove-agent <agent_address>");
+    console.error("Usage: just remove-agent <agent_address>");
     process.exit(1);
   }
 

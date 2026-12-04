@@ -20,14 +20,14 @@ anchor.setProvider(provider);
 
 
 // A script to add a new agent
-// usage: yarn add-agent <new_agent_address>
+// usage: just add-agent <new_agent_address>
 async function main() {
 
   // parse arguments
   const args = process.argv.slice(2);
   const newAgent = args.length === 1 && new PublicKey(args[0])
   if (!newAgent) {
-    console.error("Usage: yarn add-agent <new_agent_address>");
+    console.error("Usage: just add-agent <new_agent_address>");
     process.exit(1);
   }
 

@@ -46,7 +46,7 @@ anchor.setProvider(provider);
 
 
 // A script to initialize the staking pool contract
-// usage: yarn init-pool
+// usage: just init-pool
 async function main() {
 
   // derive the pool deposit authority (PDA)

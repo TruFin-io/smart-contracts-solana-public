@@ -10,7 +10,7 @@ const staker_program_id = new PublicKey(getStakerProgramId());
 
 
 // A script to claim ownership of the staker program.
-// usage: yarn claim-ownership <pending_owner_name>
+// usage: just claim-ownership <pending_owner_name>
 async function main() {
 
   // parse arguments
@@ -18,7 +18,7 @@ async function main() {
 
   const pending_owner_name = args.length === 1 && args[0];
   if (!pending_owner_name) {
-    console.error("Usage: yarn claim-ownership <pending_owner_name>");
+    console.error("Usage: just claim-ownership <pending_owner_name>");
     process.exit(1);
   }
 

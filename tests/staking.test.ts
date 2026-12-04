@@ -1,1235 +1,536 @@
-import * as anchor from "@coral-xyz/anchor";
-import { web3, BN } from "@coral-xyz/anchor";
-import {
-  Keypair,
-  PublicKey,
-  SystemProgram,
-  StakeProgram,
-  LAMPORTS_PER_SOL,
-  Transaction,
-  TransactionInstruction,
-  DeactivateStakeParams,
-  WithdrawStakeParams,
-} from "@solana/web3.js";
-import { Staker } from "../target/types/staker";
-import {
-  STAKE_POOL_PROGRAM_ID,
-  initStaker,
-  requestAirdrop,
-  moveEpochForward,
-  createStakePool,
-  addValidatorToStakePool,
-  addUserToWhitelist,
-  updateValidatorListBalance,
-  updatePoolStakeBalance,
-  getEvent,
-  getStakePoolSharePrice,
-  increaseAdditionalValidatorStake,
-  decodeValidatorListAccount,
-  getStakePool,
-  setupConfirmedProvider,
-} from "./helpers";
-import { CreateStakePoolResponse } from "./stake_pool/types";
-import {
-  TOKEN_PROGRAM_ID,
-  getAssociatedTokenAddress,
-  createAssociatedTokenAccountInstruction,
-  getAccount,
-} from "@solana/spl-token";
-
+/**
+ * Putting SOL to work: deposits through the program (plain, to a specific validator, and
+ * atomically with a third-party onboarding), and the stake manager moving stake between the
+ * reserve and the validator across epochs.
+ */
+import { BN } from "@coral-xyz/anchor";
+import { Authorized, Keypair, LAMPORTS_PER_SOL, PublicKey, StakeProgram, SystemProgram, Transaction } from "@solana/web3.js";
 import { assert } from "chai";
+import {
+  buildDepositSolIx,
+  buildUpdateStakePoolBalanceIx,
+  recordedTransientStakeSeed,
+  recordedValidatorSeed,
+  simulateExpectingLog,
+  updateValidatorListBalance,
+} from "./helpers";
+import { TestContext, assertAccountClosed, assertEvent, expectError } from "./litesvm";
 
 describe("staking", () => {
-  const provider = setupConfirmedProvider();
-  const connection = provider.connection;
-
-  let program: anchor.Program<Staker>;
-
-  let owner: anchor.Wallet;
+  let ctx: TestContext;
   let user: Keypair;
-  let manager: Keypair; // the manager authority of the stake pool program
-  let stakeManager: Keypair; // the stake manager authority of the staker program
-  let staker: Keypair; // the staker pool staker authority
-  let stakerInfoPDA: PublicKey;
-  let validatorVoteAccount: PublicKey;
-  let userWhitelistPDA: PublicKey;
-  let userPoolTokenATA: PublicKey;
-  let stakerAuthorityPDA: PublicKey;
+  let userATA: PublicKey;
 
-  let stakePoolInfo: CreateStakePoolResponse;
+  const thirdPartyUserPda = (user: PublicKey) =>
+    PublicKey.findProgramAddressSync([Buffer.from("third_party_user"), user.toBuffer()], ctx.program.programId)[0];
+  const userStatusPda = (user: PublicKey) =>
+    PublicKey.findProgramAddressSync([Buffer.from("user"), user.toBuffer()], ctx.program.programId)[0];
 
-  before(async () => {
-    // get local validator account
-    const voteAccountsAll = await connection.getVoteAccounts();
-    let voteAccounts = voteAccountsAll?.current;
-    if (voteAccounts?.length == 0) {
-      throw new Error("No vote accounts found");
-    }
-    validatorVoteAccount = new anchor.web3.PublicKey(
-      voteAccounts[0].votePubkey
-    );
-
-    // create the required keypairs
-    owner = provider.wallet as anchor.Wallet;
-    user = Keypair.generate();
-    manager = Keypair.generate();
-    stakeManager = Keypair.generate();
-    staker = Keypair.generate();
-
-    program = await initStaker(
-      provider.wallet.publicKey,
-      stakeManager.publicKey
-    );
-
-    // derive the staker authority PDA
-    [stakerAuthorityPDA] = PublicKey.findProgramAddressSync(
-      [Buffer.from("staker")],
-      program.programId
-    );
-
-    // create the stake pool with the manager and staker authorities
-    stakePoolInfo = await createStakePool(
-      program.programId,
-      manager, // Manager authority
-      staker // Staker authority
-    );
-
-    // sets stakerAuthorityPDA as the new staker authority of the pool
-    const setStakerIx = new TransactionInstruction({
-      programId: STAKE_POOL_PROGRAM_ID,
-      keys: [
-        {
-          pubkey: stakePoolInfo.accounts.stakePoolAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Stake pool
-        { pubkey: manager.publicKey, isSigner: true, isWritable: false }, // Manager
-        { pubkey: stakerAuthorityPDA, isSigner: false, isWritable: false }, // The new pool staker authority
-      ],
-      data: Buffer.from(Uint8Array.of(13)), // SetStaker instruction index
-    });
-
-    const setStakerTx = new Transaction().add(setStakerIx);
-    let tx = await provider.sendAndConfirm(setStakerTx, [manager]);
-    assert.ok(tx);
-
-    // derive the validator stake account for a new validator
-    const [validatorStakeAccount] = PublicKey.findProgramAddressSync(
-      [
-        validatorVoteAccount.toBuffer(),
-        stakePoolInfo.accounts.stakePoolAccount.toBuffer(),
-      ],
-      STAKE_POOL_PROGRAM_ID
-    );
-
-    const validatorSeed = 0;
-    const addValidatorTx = await program.methods
-      .addValidator(validatorSeed)
-      .accounts({
-        stakePool: stakePoolInfo.accounts.stakePoolAccount,
-        reserveStake: stakePoolInfo.accounts.reserveStakeAccount,
-        withdrawAuthority: stakePoolInfo.accounts.withdrawAuthorityAccount,
-        validatorList: stakePoolInfo.accounts.validatorListAccount,
-        validatorStakeAccount: validatorStakeAccount,
-        validatorVoteAccount: validatorVoteAccount,
-      })
-      .signers([owner.payer])
-      .rpc();
-    assert.ok(addValidatorTx);
-
-    // the account representing the user whitelist
-    [userWhitelistPDA] = PublicKey.findProgramAddressSync(
-      [Buffer.from("user"), user.publicKey.toBuffer()],
-      program.programId
-    );
-
-    // airdrop some SOL to the user
-    await requestAirdrop(connection, user.publicKey, 100);
-
-    // the user creates an associated token account to hold the stake pool tokens
-    userPoolTokenATA = await getAssociatedTokenAddress(
-      stakePoolInfo.accounts.poolMintAccount,
-      user.publicKey // Owner (user)
-    );
-
-    let tx2 = new anchor.web3.Transaction().add(
-      createAssociatedTokenAccountInstruction(
-        user.publicKey, // payer
-        userPoolTokenATA, // the associated token account for the stake pool token of the user
-        user.publicKey, // the user owning the new account
-        stakePoolInfo.accounts.poolMintAccount // the stake pool token mint
-      )
-    );
-    await provider.sendAndConfirm(tx2, [user]);
+  beforeEach(async () => {
+    ctx = await TestContext.create({ validator: true });
+    user = ctx.createUser();
+    userATA = await ctx.createPoolTokenAccount(user.publicKey, user);
   });
 
-  it("Deposit for a non-whitelisted user should fail", async () => {
-    const depositAmount = new BN(20 * LAMPORTS_PER_SOL);
-    try {
-      await program.methods
-        .deposit(depositAmount)
-        .accounts({
-          user: user.publicKey,
-          stakePool: stakePoolInfo.accounts.stakePoolAccount,
-          depositAuthority: stakePoolInfo.accounts.depositAuthorityAccount,
-          withdrawAuthority: stakePoolInfo.accounts.withdrawAuthorityAccount,
-          poolReserve: stakePoolInfo.accounts.reserveStakeAccount,
-          userPoolTokenAccount: userPoolTokenATA,
-          feeTokenAccount: stakePoolInfo.accounts.feesTokenAccount,
-          poolMint: stakePoolInfo.accounts.poolMintAccount,
-          referralFeeTokenAccount: stakePoolInfo.accounts.feesTokenAccount,
+  describe("deposit", () => {
+    it("Deposit for a non-whitelisted user should fail", async () => {
+      await expectError(ctx.deposit(user, 20 * LAMPORTS_PER_SOL, userATA), "UserNotWhitelisted");
+    });
+
+    it("Deposit SOL to the stake pool", async () => {
+      await ctx.whitelist(user.publicKey);
+      const userBalancePre = await ctx.balance(user.publicKey);
+      const reserveBalancePre = await ctx.balance(ctx.pool.reserveStakeAccount);
+      assert.equal(await ctx.tokenBalance(userATA), 0);
+
+      const depositAmount = 20 * LAMPORTS_PER_SOL;
+      await ctx.deposit(user, depositAmount, userATA);
+
+      // the user's SOL went to the pool reserve, and the user holds pool tokens for it
+      assert.equal(await ctx.balance(user.publicKey), userBalancePre - depositAmount);
+      assert.equal(await ctx.balance(ctx.pool.reserveStakeAccount), reserveBalancePre + depositAmount);
+      assert.isAbove(await ctx.tokenBalance(userATA), 0);
+    });
+
+    it("Emits the Deposited event", async () => {
+      await ctx.whitelist(user.publicKey);
+      const depositAmount = 1 * LAMPORTS_PER_SOL;
+      const sig = await ctx.deposit(user, depositAmount, userATA);
+      await assertEvent(ctx.program, sig, "deposited", { amount: new BN(depositAmount) });
+    });
+
+    it("Deposit SOL directly to the stake pool fails without the deposit authority", async () => {
+      await ctx.whitelist(user.publicKey);
+      // the pool's SOL deposit authority is the program's deposit PDA, which only the program can sign for
+      const tx = new Transaction().add(
+        buildDepositSolIx(ctx.pool, user.publicKey, userATA, 3 * LAMPORTS_PER_SOL, {
+          pubkey: ctx.pool.depositAuthorityAccount,
+          isSigner: false,
         })
+      );
+      await simulateExpectingLog(ctx.connection, tx, user, [], "SOL Deposit authority signature missing", "direct DepositSol");
+    });
+
+    it("Deposit SOL to a specific validator", async () => {
+      await ctx.whitelist(user.publicKey);
+      const depositAmount = 5 * LAMPORTS_PER_SOL;
+      const { transientSeed, ephemeralSeed } = await ctx.resolveSeeds({ transientSeed: 0, ephemeralSeed: 0 });
+      const transient = ctx.transientAt(transientSeed);
+
+      const userTokensPre = await ctx.tokenBalance(userATA);
+      const userBalancePre = await ctx.balance(user.publicKey);
+      const reserveBalancePre = await ctx.balance(ctx.pool.reserveStakeAccount);
+      assert.equal(await ctx.balance(transient), 0, "no transient stake before the deposit");
+
+      const sig = await ctx.depositToValidator(user, depositAmount, { transientSeed, ephemeralSeed }, userATA);
+      await assertEvent(ctx.program, sig, "depositedToSpecificValidator", {
+        amount: new BN(depositAmount),
+        validator: ctx.voteAccount,
+      });
+
+      // the user paid the deposit and the transient stake account's rent
+      assert.equal(await ctx.balance(user.publicKey), userBalancePre - depositAmount - ctx.stakeRent);
+      // nothing went through the reserve
+      assert.equal(await ctx.balance(ctx.pool.reserveStakeAccount), reserveBalancePre);
+      // the deposit is activating on the validator
+      assert.equal(Number((await ctx.validatorInfo()).transient_stake_lamports), depositAmount + ctx.stakeRent);
+      assert.isAbove(await ctx.tokenBalance(userATA), userTokensPre);
+    });
+
+    it("Deposit SOL to a specific validator whose stake is active", async () => {
+      await ctx.whitelist(user.publicKey);
+      // the validator stake added with the pool is active from the next epoch
+      await ctx.moveEpochForwardAndUpdatePool();
+
+      const depositAmount = 5 * LAMPORTS_PER_SOL;
+      await ctx.depositToValidator(user, depositAmount, {}, userATA);
+      assert.equal(Number((await ctx.validatorInfo()).transient_stake_lamports), depositAmount + ctx.stakeRent);
+    });
+
+    it("Deposit SOL to a specific validator fails once the validator stake is deactivating or inactive", async () => {
+      await ctx.whitelist(user.publicKey);
+      await ctx.moveEpochForwardAndUpdatePool();
+      // what the permissionless DeactivateDelinquent does to a validator delinquent for 5 epochs
+      ctx.client.deactivateStake(ctx.validatorStakeAccount);
+
+      await expectError(ctx.depositToValidator(user, 5 * LAMPORTS_PER_SOL, {}, userATA), "ValidatorStakeNotActive");
+      assert.equal(Number((await ctx.validatorInfo()).transient_stake_lamports), 0, "no transient stake was created");
+
+      // with no transient that cannot merge, the next epoch's merge-mode update goes through
+      await ctx.moveEpochForwardAndUpdatePool();
+      assert.equal((await ctx.stakePool()).lastUpdateEpoch.toString(), ctx.epoch().toString());
+
+      // the validator stake is now inactive, and deposits to it are still rejected
+      await expectError(ctx.depositToValidator(user, 5 * LAMPORTS_PER_SOL, {}, userATA), "ValidatorStakeNotActive");
+    });
+
+    it("Deposit SOL to a specific validator fails when another active stake account stands in for a deactivated validator stake", async () => {
+      await ctx.whitelist(user.publicKey);
+      await ctx.moveEpochForwardAndUpdatePool();
+
+      // a stake account of the user's own: stake-program owned, delegated to the same validator, not deactivating
+      const substitute = Keypair.generate();
+      await ctx.send(
+        [
+          ...StakeProgram.createAccount({
+            fromPubkey: user.publicKey,
+            stakePubkey: substitute.publicKey,
+            authorized: new Authorized(user.publicKey, user.publicKey),
+            lamports: 5 * LAMPORTS_PER_SOL,
+          }).instructions,
+          ...StakeProgram.delegate({ stakePubkey: substitute.publicKey, authorizedPubkey: user.publicKey, votePubkey: ctx.voteAccount }).instructions,
+        ],
+        [user, substitute]
+      );
+      ctx.client.deactivateStake(ctx.validatorStakeAccount);
+
+      // it passes the Staker's check, and the Stake Pool rejects it: InvalidStakeAccountAddress (0xf)
+      const { transientSeed, ephemeralSeed } = await ctx.resolveSeeds();
+      await expectError(
+        ctx.program.methods
+          .depositToSpecificValidator(new BN(LAMPORTS_PER_SOL), transientSeed, ephemeralSeed)
+          .accounts({
+            ...ctx.depositToValidatorAccounts(user.publicKey, userATA, transientSeed, ephemeralSeed),
+            validatorStakeAccount: substitute.publicKey,
+          })
+          .signers([user])
+          .rpc(),
+        0xf
+      );
+      assert.equal(Number((await ctx.validatorInfo()).transient_stake_lamports), 0, "no transient stake was created");
+    });
+
+    describe("a reserve credit made earlier in the epoch is priced in before the deposit mints", () => {
+      const credit = 5 * LAMPORTS_PER_SOL;
+      const depositAmount = 10 * LAMPORTS_PER_SOL;
+      type Path = "deposit" | "deposit_to_specific_validator";
+
+      /**
+       * On `c`: an incumbent deposit, then a plain transfer to the reserve with no pool update (how
+       * the validator's rewards used to arrive), then a fresh whitelisted user deposits
+       * through `path`, after an UpdateStakePoolBalance of its own when `updateFirst`. Returns the
+       * pool tokens the deposit minted, and the pool's total_lamports before and after it.
+       */
+      async function depositAfterReserveCredit(c: TestContext, path: Path, updateFirst: boolean) {
+        const incumbent = c.createUser();
+        await c.whitelist(incumbent.publicKey);
+        await c.deposit(incumbent, 20 * LAMPORTS_PER_SOL);
+        await c.send([SystemProgram.transfer({ fromPubkey: c.owner.publicKey, toPubkey: c.pool.reserveStakeAccount, lamports: credit })]);
+        if (updateFirst) await c.send([buildUpdateStakePoolBalanceIx(c.pool)]);
+
+        const depositor = c.createUser();
+        await c.whitelist(depositor.publicKey);
+        const ata = await c.createPoolTokenAccount(depositor.publicKey, depositor);
+        const totalBefore = Number((await c.stakePool()).totalLamports);
+        if (path === "deposit") await c.deposit(depositor, depositAmount, ata);
+        else await c.depositToValidator(depositor, depositAmount, {}, ata);
+        return { minted: await c.tokenBalance(ata), totalBefore, totalAfter: Number((await c.stakePool()).totalLamports) };
+      }
+
+      for (const path of ["deposit", "deposit_to_specific_validator"] as Path[]) {
+        it(`through ${path}`, async () => {
+          const credited = await depositAfterReserveCredit(ctx, path, false);
+          const control = await depositAfterReserveCredit(await TestContext.create({ validator: true }), path, true);
+
+          // the deposit folded the credit into total_lamports (DepositSol also takes the transient
+          // stake account's rent on the validator path)
+          const deposited = path === "deposit" ? depositAmount : depositAmount + ctx.stakeRent;
+          assert.equal(credited.totalAfter, credited.totalBefore + credit + deposited);
+          // and minted exactly what a deposit after a pool update mints, not the extra tokens of the
+          // mint at the stale cached total
+          assert.equal(credited.minted, control.minted);
+        });
+      }
+    });
+
+    it("Deposit SOL to a non-existing validator should fail", async () => {
+      await ctx.whitelist(user.publicKey);
+      const unknownValidator = Keypair.generate().publicKey;
+      const { transientSeed, ephemeralSeed } = await ctx.resolveSeeds({ transientSeed: 0, ephemeralSeed: 0 });
+      await expectError(
+        ctx.program.methods
+          .depositToSpecificValidator(new BN(5 * LAMPORTS_PER_SOL), transientSeed, ephemeralSeed)
+          .accounts({
+            ...ctx.depositToValidatorAccounts(user.publicKey, userATA, transientSeed, ephemeralSeed),
+            validatorVoteAccount: unknownValidator,
+          })
+          .signers([user])
+          .rpc(),
+        `Vote account ${unknownValidator} not found in stake pool`
+      );
+    });
+  });
+
+  describe("the pool balance refresh in deposit", () => {
+    beforeEach(async () => {
+      await ctx.whitelist(user.publicKey);
+      const incumbent = ctx.createUser();
+      await ctx.whitelist(incumbent.publicKey);
+      await ctx.deposit(incumbent, 20 * LAMPORTS_PER_SOL);
+    });
+
+    const depositWith = (validatorList: PublicKey) =>
+      ctx.program.methods
+        .deposit(new BN(LAMPORTS_PER_SOL))
+        .accounts({ ...ctx.depositAccounts(user.publicKey, userATA), validatorList })
         .signers([user])
         .rpc();
 
-      throw new Error("Non-whitelisted user should not be able to deposit");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "UserNotWhitelisted");
-    }
-  });
-
-  it("Deposit SOL to the stake pool", async () => {
-    // whitelist the user
-    await addUserToWhitelist(program, user.publicKey);
-
-    await moveEpochForward(connection, 1);
-
-    // update the stake pool validator list
-    await updateValidatorListBalance(
-      validatorVoteAccount,
-      stakePoolInfo.accounts.stakePoolAccount,
-      stakePoolInfo.accounts.withdrawAuthorityAccount,
-      stakePoolInfo.accounts.validatorListAccount,
-      stakePoolInfo.accounts.reserveStakeAccount
-    );
-
-    // update the stake pool total stake balance
-    await updatePoolStakeBalance(
-      stakePoolInfo.accounts.stakePoolAccount,
-      stakePoolInfo.accounts.withdrawAuthorityAccount,
-      stakePoolInfo.accounts.validatorListAccount,
-      stakePoolInfo.accounts.reserveStakeAccount,
-      stakePoolInfo.accounts.poolMintAccount,
-      stakePoolInfo.accounts.feesTokenAccount
-    );
-
-    // verify the user stake pool token balance before the deposit is 0
-    const userBalancePre = await connection.getBalance(user.publicKey);
-    const userPollTokenAccountPre = await getAccount(
-      provider.connection,
-      userPoolTokenATA
-    );
-    assert.equal(Number(userPollTokenAccountPre.amount), 0);
-
-    const poolReserveBalancePre = await connection.getBalance(
-      stakePoolInfo.accounts.reserveStakeAccount
-    );
-
-    // deposit 20 SOL
-    const depositAmount = new BN(20 * LAMPORTS_PER_SOL);
-    const tx = await program.methods
-      .deposit(depositAmount)
-      .accounts({
-        user: user.publicKey,
-        stakePool: stakePoolInfo.accounts.stakePoolAccount,
-        depositAuthority: stakePoolInfo.accounts.depositAuthorityAccount,
-        withdrawAuthority: stakePoolInfo.accounts.withdrawAuthorityAccount,
-        poolReserve: stakePoolInfo.accounts.reserveStakeAccount,
-        userPoolTokenAccount: userPoolTokenATA,
-        feeTokenAccount: stakePoolInfo.accounts.feesTokenAccount,
-        poolMint: stakePoolInfo.accounts.poolMintAccount,
-        referralFeeTokenAccount: stakePoolInfo.accounts.feesTokenAccount, // Same as fee for simplicity
-      })
-      .signers([user])
-      .rpc();
-
-    assert.ok(tx);
-
-    // verify the user SOL balance was decreased by the deposit amount
-    const userBalance = await connection.getBalance(user.publicKey);
-    assert.equal(userBalance, userBalancePre - depositAmount.toNumber());
-
-    // verify the stake pool reserve account balance was increased by the deposit amount
-    const poolReserveBalance = await connection.getBalance(
-      stakePoolInfo.accounts.reserveStakeAccount
-    );
-    assert.equal(
-      poolReserveBalance,
-      poolReserveBalancePre + depositAmount.toNumber()
-    );
-
-    // verify the user received the stake pool tokens
-    const userPollTokenAccount = await getAccount(
-      provider.connection,
-      userPoolTokenATA
-    );
-    assert(Number(userPollTokenAccount.amount) > 0);
-  });
-
-  it("Emits Deposited event", async () => {
-    const depositAmount = new BN(1 * LAMPORTS_PER_SOL);
-    const tx = await program.methods
-      .deposit(depositAmount)
-      .accounts({
-        user: user.publicKey,
-        stakePool: stakePoolInfo.accounts.stakePoolAccount,
-        depositAuthority: stakePoolInfo.accounts.depositAuthorityAccount,
-        withdrawAuthority: stakePoolInfo.accounts.withdrawAuthorityAccount,
-        poolReserve: stakePoolInfo.accounts.reserveStakeAccount,
-        userPoolTokenAccount: userPoolTokenATA,
-        feeTokenAccount: stakePoolInfo.accounts.feesTokenAccount,
-        poolMint: stakePoolInfo.accounts.poolMintAccount,
-        referralFeeTokenAccount: stakePoolInfo.accounts.feesTokenAccount,
-      })
-      .transaction();
-
-    const txHash = await program.provider.sendAndConfirm(tx, [user], {
-      commitment: "confirmed",
+    it("rejects a validator list that is not the pool's", async () => {
+      // InvalidValidatorStakeList (0x8), from the UpdateStakePoolBalance CPI
+      for (const wrong of [Keypair.generate().publicKey, ctx.pool.stakePoolAccount, ctx.pool.reserveStakeAccount]) {
+        await expectError(depositWith(wrong), 0x8);
+      }
+      assert.equal(await ctx.tokenBalance(userATA), 0);
     });
 
-    // verify the Deposited event was emitted with the correct data
-    const event = await getEvent(program, txHash, "deposited");
-    assert.ok(event);
-    assert.strictEqual(event.data.amount.toNumber(), depositAmount.toNumber());
-  });
+    it("prices in a reserve credit even when the depositor appends the pool update to the deposit", async () => {
+      await ctx.send([SystemProgram.transfer({ fromPubkey: ctx.owner.publicKey, toPubkey: ctx.pool.reserveStakeAccount, lamports: 5 * LAMPORTS_PER_SOL })]);
+      const stale = await ctx.stakePool();
+      const depositIx = await ctx.program.methods
+        .deposit(new BN(10 * LAMPORTS_PER_SOL))
+        .accounts(ctx.depositAccounts(user.publicKey, userATA))
+        .instruction();
+      await ctx.send([depositIx, buildUpdateStakePoolBalanceIx(ctx.pool)], [user]);
 
-  it("Deposit SOL directly to the stake pool should fail", async () => {
-    const depositLamports = 3 * LAMPORTS_PER_SOL;
-
-    const depositSolIx = new TransactionInstruction({
-      programId: STAKE_POOL_PROGRAM_ID,
-      keys: [
-        {
-          pubkey: stakePoolInfo.accounts.stakePoolAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Stake pool
-        {
-          pubkey: stakePoolInfo.accounts.withdrawAuthorityAccount,
-          isSigner: false,
-          isWritable: false,
-        }, // Stake pool withdraw authority PDA
-        {
-          pubkey: stakePoolInfo.accounts.reserveStakeAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Reserve stake account, to deposit SOL
-        { pubkey: user.publicKey, isSigner: true, isWritable: true }, // Account providing lamports to be deposited into the pool
-        { pubkey: userPoolTokenATA, isSigner: false, isWritable: true }, // User account to receive pool tokens
-        {
-          pubkey: stakePoolInfo.accounts.feesTokenAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Account to receive fee tokens
-        {
-          pubkey: stakePoolInfo.accounts.feesTokenAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Account to receive a portion of fee as referral fees
-        {
-          pubkey: stakePoolInfo.accounts.poolMintAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Pool token mint
-        { pubkey: SystemProgram.programId, isSigner: false, isWritable: false }, // System program
-        { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false }, // SPL Token program
-        {
-          pubkey: stakePoolInfo.accounts.depositAuthorityAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // (Optional) Stake pool sol deposit authority.
-      ],
-      data: Buffer.concat([
-        Buffer.from(Uint8Array.of(14)), // Instruction index for DepositSol
-        new BN(depositLamports).toArrayLike(Buffer, "le", 8), // Deposit amount (u64)
-      ]),
+      const fresh = await ctx.stakePool();
+      // the mint at the stale cached total, from before the credit
+      const staleMint = (10 * LAMPORTS_PER_SOL * Number(stale.poolTokenSupply)) / Number(stale.totalLamports);
+      assert.isBelow(await ctx.tokenBalance(userATA), 0.9 * staleMint, "the credit was in the total before the mint");
+      assert.equal(Number(fresh.totalLamports), Number(stale.totalLamports) + 15 * LAMPORTS_PER_SOL);
     });
 
-    // create the DepositSol transaction and sign it with the user's keypair
-    const depositTx = new Transaction().add(depositSolIx);
-    const { blockhash } = await connection.getLatestBlockhash("confirmed");
-    depositTx.recentBlockhash = blockhash;
-    depositTx.feePayer = user.publicKey;
-    depositTx.sign(user);
+    for (const path of ["deposit", "deposit_to_specific_validator"] as const) {
+      const depositThrough = () =>
+        path === "deposit"
+          ? ctx.deposit(user, LAMPORTS_PER_SOL, userATA)
+          : ctx.depositToValidator(user, LAMPORTS_PER_SOL, {}, userATA);
 
-    try {
-      await provider.simulate(depositTx);
-      throw new Error("Deposit SOL directly to the stake pool should fail");
-    } catch (e) {
-      // verify that the tx failed because the signature of the SOL Deposit authority was missing
-      const missingSignature = e.simulationResponse.logs.some((log: string) =>
-        log.includes("SOL Deposit authority signature missing")
-      );
-      assert.ok(
-        missingSignature,
-        "SOL Deposit authority signature should be missing"
-      );
-    }
-  });
-
-  it("Withdrawing 0.5 Pool Tokens worth of SOL from the stake pool directly should fail", async () => {
-    // the amount of pool tokens to withdraw
-    const withdrawAmount = 0.5 * LAMPORTS_PER_SOL;
-
-    // construct the WithdrawSol instruction
-    const withdrawSolIx = new TransactionInstruction({
-      programId: STAKE_POOL_PROGRAM_ID,
-      keys: [
-        {
-          pubkey: stakePoolInfo.accounts.stakePoolAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Stake pool
-        {
-          pubkey: stakePoolInfo.accounts.withdrawAuthorityAccount,
-          isSigner: false,
-          isWritable: false,
-        }, // Stake pool withdraw authority
-        { pubkey: user.publicKey, isSigner: true, isWritable: false }, // User transfer authority
-        { pubkey: userPoolTokenATA, isSigner: false, isWritable: true }, // User's pool token account
-        {
-          pubkey: stakePoolInfo.accounts.reserveStakeAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Reserve stake account
-        { pubkey: user.publicKey, isSigner: false, isWritable: true }, // Account receiving SOL
-        {
-          pubkey: stakePoolInfo.accounts.feesTokenAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Fee token account
-        {
-          pubkey: stakePoolInfo.accounts.poolMintAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Pool token mint account
-        {
-          pubkey: web3.SYSVAR_CLOCK_PUBKEY,
-          isSigner: false,
-          isWritable: false,
-        }, // Clock sysvar
-        {
-          pubkey: web3.SYSVAR_STAKE_HISTORY_PUBKEY,
-          isSigner: false,
-          isWritable: false,
-        }, // Stake history sysvar
-        { pubkey: StakeProgram.programId, isSigner: false, isWritable: false }, // Stake program account
-        { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false }, // SPL Token program
-        {
-          pubkey: stakePoolInfo.accounts.withdrawAuthorityAccount,
-          isSigner: false,
-          isWritable: false,
-        }, // optional stake pool withdraw authority
-      ],
-      data: Buffer.concat([
-        Buffer.from(Uint8Array.of(16)), // Instruction index for WithdrawSol
-        new BN(withdrawAmount).toArrayLike(Buffer, "le", 8), // Withdraw amount (u64)
-      ]),
-    });
-
-    // send the WithdrawSol transaction
-    const transaction = new Transaction().add(withdrawSolIx);
-    const { blockhash } = await connection.getLatestBlockhash("confirmed");
-    transaction.recentBlockhash = blockhash;
-    transaction.feePayer = user.publicKey;
-    try {
-      await provider.simulate(transaction);
-      throw new Error(
-        "Withdrawing SOL directly from the stake pool should fail"
-      );
-    } catch (e) {
-      // verify that the tx failed because the signature of the SOL withdraw authority was missing
-      const missingSignature = e.simulationResponse.logs.some((log: string) =>
-        log.includes("SOL withdraw authority signature missing")
-      );
-      assert.ok(
-        missingSignature,
-        "SOL Withdraw authority signature should be missing"
-      );
-    }
-  });
-
-  it("Withdraw stake directly from stake pool works regardless of withdraw authority", async () => {
-    // the amount of pool tokens to withdraw
-    const withdrawAmount = 0.5 * LAMPORTS_PER_SOL;
-    const newStakeAccount = web3.Keypair.generate();
-
-    const createAccountIx = SystemProgram.createAccount({
-      fromPubkey: user.publicKey,
-      newAccountPubkey: newStakeAccount.publicKey,
-      lamports: await connection.getMinimumBalanceForRentExemption(
-        StakeProgram.space
-      ),
-      space: StakeProgram.space,
-      programId: StakeProgram.programId,
-    });
-
-    const tx = new Transaction().add(createAccountIx);
-
-    await provider.sendAndConfirm(tx, [newStakeAccount, user], {
-      commitment: "confirmed",
-    });
-
-    const poolReservePreBalance = await connection.getBalance(
-      stakePoolInfo.accounts.reserveStakeAccount
-    );
-    const userPoolTokenPreBalance = await connection.getTokenAccountBalance(
-      userPoolTokenATA
-    );
-    const sharePricePre = await getStakePoolSharePrice(
-      connection,
-      stakePoolInfo.accounts.stakePoolAccount
-    );
-
-    // construct the WithdrawStake instruction
-    const withdrawStakeIx = new TransactionInstruction({
-      programId: STAKE_POOL_PROGRAM_ID,
-      keys: [
-        {
-          pubkey: stakePoolInfo.accounts.stakePoolAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: stakePoolInfo.accounts.validatorListAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: stakePoolInfo.accounts.withdrawAuthorityAccount,
-          isSigner: false,
-          isWritable: false,
-        }, // Stake pool withdraw authority
-        {
-          pubkey: stakePoolInfo.accounts.reserveStakeAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Validator or reserve stake account to split
-        {
-          pubkey: newStakeAccount.publicKey,
-          isSigner: false,
-          isWritable: true,
-        },
-        { pubkey: user.publicKey, isSigner: false, isWritable: false },
-        { pubkey: user.publicKey, isSigner: true, isWritable: false },
-        { pubkey: userPoolTokenATA, isSigner: false, isWritable: true },
-        {
-          pubkey: stakePoolInfo.accounts.feesTokenAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: stakePoolInfo.accounts.poolMintAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: web3.SYSVAR_CLOCK_PUBKEY,
-          isSigner: false,
-          isWritable: false,
-        },
-        { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-        { pubkey: StakeProgram.programId, isSigner: false, isWritable: false },
-      ],
-      data: Buffer.concat([
-        Buffer.from(Uint8Array.of(10)), // Instruction index for WithdrawStake
-        new BN(withdrawAmount).toArrayLike(Buffer, "le", 8), // Withdraw amount (u64)
-      ]),
-    });
-
-    // send the WithdrawStake transaction
-    const transaction = new Transaction().add(withdrawStakeIx);
-    const txHash = await provider.sendAndConfirm(transaction, [user]);
-    assert.ok(txHash);
-
-    // the amount of stake withdrawn should be the amount of pool tokens withdrawn * the share price
-    const sharePrice = await getStakePoolSharePrice(
-      connection,
-      stakePoolInfo.accounts.stakePoolAccount
-    );
-    const expectedStakeAmountWithdrawn = Math.floor(
-      withdrawAmount * sharePricePre
-    );
-
-    // verify that the share price didn't change significantly after the withdrawal
-    assert(Math.abs(sharePrice - sharePricePre) < 0.000000001);
-
-    // verify that the validator stake account balance decreased by the expected amount
-    const poolReserveBalance = await connection.getBalance(
-      stakePoolInfo.accounts.reserveStakeAccount
-    );
-
-    const poolReserveStakeBalanceDiff =
-      poolReservePreBalance - poolReserveBalance;
-    // account for 1% withdrawal fee
-    let fees =
-      (BigInt(Math.floor(expectedStakeAmountWithdrawn)) *
-        stakePoolInfo.stakePool.stakeWithdrawalFee.numerator) /
-      stakePoolInfo.stakePool.stakeWithdrawalFee.denominator;
-    assert.equal(
-      BigInt(Math.floor(poolReserveStakeBalanceDiff)) + fees,
-      BigInt(Math.floor(expectedStakeAmountWithdrawn))
-    );
-
-    // verify that user pool tokens were burned
-    const userPoolTokenBalance = await connection.getTokenAccountBalance(
-      userPoolTokenATA
-    );
-    const userPoolTokenDiff =
-      Number(userPoolTokenPreBalance.value.amount) -
-      Number(userPoolTokenBalance.value.amount);
-    assert.equal(userPoolTokenDiff, withdrawAmount);
-
-    // verify that the new stake account received the withdrawn stake
-    const newStakeBalance = await connection.getBalance(
-      newStakeAccount.publicKey
-    );
-    assert.equal(
-      newStakeBalance,
-      expectedStakeAmountWithdrawn -
-        Number(fees) +
-        (await connection.getMinimumBalanceForRentExemption(StakeProgram.space))
-    );
-  });
-
-  it("Deposit SOL to a specific validator", async () => {
-    await moveEpochForward(connection, 1);
-    // update the stake pool validator list
-    await updateValidatorListBalance(
-      validatorVoteAccount,
-      stakePoolInfo.accounts.stakePoolAccount,
-      stakePoolInfo.accounts.withdrawAuthorityAccount,
-      stakePoolInfo.accounts.validatorListAccount,
-      stakePoolInfo.accounts.reserveStakeAccount
-    );
-    // update the stake pool total stake balance
-    await updatePoolStakeBalance(
-      stakePoolInfo.accounts.stakePoolAccount,
-      stakePoolInfo.accounts.withdrawAuthorityAccount,
-      stakePoolInfo.accounts.validatorListAccount,
-      stakePoolInfo.accounts.reserveStakeAccount,
-      stakePoolInfo.accounts.poolMintAccount,
-      stakePoolInfo.accounts.feesTokenAccount
-    );
-
-    const userPollTokenAccountPre = await getAccount(
-      provider.connection,
-      userPoolTokenATA
-    );
-
-    const poolReserveBalancePre = await connection.getBalance(
-      stakePoolInfo.accounts.reserveStakeAccount
-    );
-
-    const newStakeAccount = web3.Keypair.generate();
-    const depositAmount = new BN(5 * LAMPORTS_PER_SOL);
-
-    const stakeAccountTx = await provider.sendAndConfirm(
-      new Transaction().add(
-        StakeProgram.createAccount({
-          fromPubkey: user.publicKey,
-          /** Address of the new stake account */
-          stakePubkey: newStakeAccount.publicKey,
-          /** Authorities of the new stake account */
-          authorized: {
-            staker: user.publicKey,
-            withdrawer: stakePoolInfo.accounts.depositAuthorityAccount,
-          },
-          /** Funding amount */
-          lamports:
-            (await connection.getMinimumBalanceForRentExemption(
-              StakeProgram.space
-            )) + depositAmount.toNumber(),
-        })
-      ),
-      [user, newStakeAccount]
-    );
-    assert.ok(stakeAccountTx);
-
-    let validatorList = await decodeValidatorListAccount(
-      connection,
-      stakePoolInfo.accounts.validatorListAccount
-    );
-    let firstValidator = validatorList.validators[0];
-    const userBalancePre = await connection.getBalance(user.publicKey);
-
-    // derive the transient stake account PDA
-    const transientStakeSeed = 0;
-    const [transientStakeAccount] = await PublicKey.findProgramAddressSync(
-      [
-        Buffer.from("transient"),
-        firstValidator.vote_account_address.toBuffer(),
-        stakePoolInfo.accounts.stakePoolAccount.toBuffer(),
-        new BN(transientStakeSeed).toArrayLike(Buffer, "le", 8),
-      ],
-      STAKE_POOL_PROGRAM_ID
-    );
-
-    // derive the ephemeral stake account PDA
-    const ephemeralStakeSeed = 0;
-    const [ephemeralStakeAccount] = await PublicKey.findProgramAddressSync(
-      [
-        Buffer.from("ephemeral"),
-        stakePoolInfo.accounts.stakePoolAccount.toBuffer(),
-        new BN(ephemeralStakeSeed).toArrayLike(Buffer, "le", 8),
-      ],
-      STAKE_POOL_PROGRAM_ID
-    );
-
-    // derive the validator stake account PDA
-    const [validatorStakeAccount] = PublicKey.findProgramAddressSync(
-      [
-        firstValidator.vote_account_address.toBuffer(),
-        stakePoolInfo.accounts.stakePoolAccount.toBuffer(),
-      ],
-      STAKE_POOL_PROGRAM_ID
-    );
-
-    // the transient stake account should not have any balance before the increase
-    const transientStakeAccountBalancePre = await connection.getBalance(
-      transientStakeAccount
-    );
-    assert.equal(transientStakeAccountBalancePre, 0);
-
-    const tx = await program.methods
-      .depositToSpecificValidator(depositAmount, new BN(transientStakeSeed), new BN(ephemeralStakeSeed))
-      .accounts({
-        user: user.publicKey,
-        stakePool: stakePoolInfo.accounts.stakePoolAccount,
-        depositAuthority: stakePoolInfo.accounts.depositAuthorityAccount,
-        withdrawAuthority: stakePoolInfo.accounts.withdrawAuthorityAccount,
-        poolReserve: stakePoolInfo.accounts.reserveStakeAccount,
-        userPoolTokenAccount: userPoolTokenATA,
-        feeTokenAccount: stakePoolInfo.accounts.feesTokenAccount,
-        poolMint: stakePoolInfo.accounts.poolMintAccount,
-        referralFeeTokenAccount: stakePoolInfo.accounts.feesTokenAccount, // Same as fee for simplicity
-        validatorList: stakePoolInfo.accounts.validatorListAccount,
-        ephemeralStakeAccount: ephemeralStakeAccount,
-        transientStakeAccount: transientStakeAccount,
-        validatorStakeAccount: validatorStakeAccount,
-        validatorVoteAccount: firstValidator.vote_account_address,
-      })
-      .signers([user])
-      .transaction();
-
-    const txHash = await program.provider.sendAndConfirm(tx, [user], {
-      commitment: "confirmed",
-    });
-
-    // verify the Deposited event was emitted with the correct data
-    const event = await getEvent(
-      program,
-      txHash,
-      "depositedToSpecificValidator"
-    );
-    assert.strictEqual(event.data.amount.toNumber(), depositAmount.toNumber());
-    assert.strictEqual(
-      event.data.validator.toBase58(),
-      firstValidator.vote_account_address.toBase58()
-    );
-
-    // verify the user SOL balance was decreased by the deposit amount
-    let stakeAccountRent =
-      await provider.connection.getMinimumBalanceForRentExemption(
-        StakeProgram.space
-      );
-    const userBalance = await connection.getBalance(user.publicKey);
-    assert.equal(
-      userBalance,
-      userBalancePre - depositAmount.toNumber() - stakeAccountRent
-    );
-
-    // verify the stake pool reserve account balance was not increased
-    const poolReserveBalance = await connection.getBalance(
-      stakePoolInfo.accounts.reserveStakeAccount
-    );
-    assert.equal(poolReserveBalance, poolReserveBalancePre);
-
-    // verify the stake account received the deposit
-    validatorList = await decodeValidatorListAccount(
-      connection,
-      stakePoolInfo.accounts.validatorListAccount
-    );
-    firstValidator = validatorList.validators[0];
-    assert.equal(
-      firstValidator.transient_stake_lamports,
-      BigInt(depositAmount.toNumber()) + BigInt(stakeAccountRent)
-    );
-
-    // verify the user received the stake pool tokens
-    const userPollTokenAccount = await getAccount(
-      provider.connection,
-      userPoolTokenATA
-    );
-    assert(
-      Number(userPollTokenAccount.amount) > userPollTokenAccountPre.amount
-    );
-  });
-
-  it("Deposit SOL to a non-existing validator should fail", async () => {
-    const newStakeAccount = web3.Keypair.generate();
-    const depositAmount = new BN(5 * LAMPORTS_PER_SOL);
-
-    const stakeAccountTx = await provider.sendAndConfirm(
-      new Transaction().add(
-        StakeProgram.createAccount({
-          fromPubkey: user.publicKey,
-          stakePubkey: newStakeAccount.publicKey,
-          authorized: {
-            staker: user.publicKey,
-            withdrawer: stakePoolInfo.accounts.depositAuthorityAccount,
-          },
-          lamports:
-            (await connection.getMinimumBalanceForRentExemption(
-              StakeProgram.space
-            )) + depositAmount.toNumber(),
-        })
-      ),
-      [user, newStakeAccount]
-    );
-    assert.ok(stakeAccountTx);
-
-    let validatorList = await decodeValidatorListAccount(
-      connection,
-      stakePoolInfo.accounts.validatorListAccount
-    );
-    let firstValidator = validatorList.validators[0];
-    let validator = Keypair.generate();
-
-    // derive the transient stake account PDA
-    const transientStakeSeed = 0;
-    const [transientStakeAccount] = PublicKey.findProgramAddressSync(
-      [
-        Buffer.from("transient"),
-        firstValidator.vote_account_address.toBuffer(),
-        stakePoolInfo.accounts.stakePoolAccount.toBuffer(),
-        new BN(transientStakeSeed).toArrayLike(Buffer, "le", 8),
-      ],
-      STAKE_POOL_PROGRAM_ID
-    );
-
-    // derive the ephemeral stake account PDA
-    const ephemeralStakeSeed = 0;
-    const [ephemeralStakeAccount] = PublicKey.findProgramAddressSync(
-      [
-        Buffer.from("ephemeral"),
-        stakePoolInfo.accounts.stakePoolAccount.toBuffer(),
-        new BN(ephemeralStakeSeed).toArrayLike(Buffer, "le", 8),
-      ],
-      STAKE_POOL_PROGRAM_ID
-    );
-
-    // derive the validator stake account PDA
-    const [validatorStakeAccount] = PublicKey.findProgramAddressSync(
-      [
-        firstValidator.vote_account_address.toBuffer(),
-        stakePoolInfo.accounts.stakePoolAccount.toBuffer(),
-      ],
-      STAKE_POOL_PROGRAM_ID
-    );
-
-    // the transient stake account should not have any balance before the increase
-    const transientStakeAccountBalancePre = await connection.getBalance(
-      transientStakeAccount
-    );
-
-    try {
-      const tx = await program.methods
-        .depositToSpecificValidator(depositAmount, new BN(transientStakeSeed), new BN(ephemeralStakeSeed))
-        .accounts({
-          user: user.publicKey,
-          stakePool: stakePoolInfo.accounts.stakePoolAccount,
-          depositAuthority: stakePoolInfo.accounts.depositAuthorityAccount,
-          withdrawAuthority: stakePoolInfo.accounts.withdrawAuthorityAccount,
-          poolReserve: stakePoolInfo.accounts.reserveStakeAccount,
-          userPoolTokenAccount: userPoolTokenATA,
-          feeTokenAccount: stakePoolInfo.accounts.feesTokenAccount,
-          poolMint: stakePoolInfo.accounts.poolMintAccount,
-          referralFeeTokenAccount: stakePoolInfo.accounts.feesTokenAccount, // Same as fee for simplicity
-          validatorList: stakePoolInfo.accounts.validatorListAccount,
-          ephemeralStakeAccount: ephemeralStakeAccount,
-          transientStakeAccount: transientStakeAccount,
-          validatorStakeAccount: validatorStakeAccount,
-          validatorVoteAccount: validator.publicKey,
-        })
-        .signers([user])
-        .transaction();
-
-      const txHash = await program.provider.sendAndConfirm(tx, [user], {
-        commitment: "confirmed",
+      it(`${path} fails with StakeListOutOfDate in a new epoch until the validator list is updated`, async () => {
+        ctx.moveEpochForward();
+        await expectError(depositThrough(), 0x10);
       });
-      assert.ok(txHash);
-    } catch (e) {
-      const voteAccountError = e.logs.includes(
-        `Program log: Vote account ${validator.publicKey} not found in stake pool`
-      );
-      assert.ok(voteAccountError);
+
+      it(`${path} completes the pool's epoch update once the validator list is updated`, async () => {
+        ctx.moveEpochForward();
+        const info = await ctx.validatorInfo();
+        await updateValidatorListBalance(
+          ctx.provider,
+          ctx.voteAccount,
+          ctx.pool.stakePoolAccount,
+          ctx.pool.withdrawAuthorityAccount,
+          ctx.pool.validatorListAccount,
+          ctx.pool.reserveStakeAccount,
+          recordedTransientStakeSeed(info),
+          recordedValidatorSeed(info)
+        );
+        assert.isBelow(Number((await ctx.stakePool()).lastUpdateEpoch), ctx.epoch(), "the pool is still behind");
+
+        await depositThrough();
+        assert.equal(Number((await ctx.stakePool()).lastUpdateEpoch), ctx.epoch());
+        // the validator path also goes on to stake the deposit
+        const staked = path === "deposit" ? 0 : LAMPORTS_PER_SOL + ctx.stakeRent;
+        assert.equal(Number((await ctx.validatorInfo()).transient_stake_lamports), staked);
+      });
     }
   });
 
-  it("Withdraw active stake from stake pool", async () => {
-    // fetch the staker info account
-    [stakerInfoPDA] = PublicKey.findProgramAddressSync(
-      [Buffer.from("staker_info")],
-      program.programId
-    );
+  describe("third-party onboarding and deposit", () => {
+    let custodian: Keypair;
 
-    let stakeAccountRent =
-      await provider.connection.getMinimumBalanceForRentExemption(
-        StakeProgram.space
+    const onboardIx = () =>
+      ctx.program.methods.thirdPartyAddUserToWhitelist(user.publicKey).accountsPartial({ signer: custodian.publicKey }).instruction();
+    const depositIx = (lamports: number) =>
+      ctx.program.methods.deposit(new BN(lamports)).accountsPartial(ctx.depositAccounts(user.publicKey, userATA)).instruction();
+
+    beforeEach(async () => {
+      custodian = ctx.createUser();
+      await ctx.program.methods.addThirdPartyAgent(custodian.publicKey).rpc();
+    });
+
+    it("Onboards and deposits for a fresh user in a single atomic transaction", async () => {
+      const depositAmount = 10 * LAMPORTS_PER_SOL;
+
+      // ix1: the custodian whitelists the user; ix2: the user deposits
+      const sig = await ctx.provider.sendAndConfirm(new Transaction().add(await onboardIx(), await depositIx(depositAmount)), [custodian, user]);
+
+      // the user is owned by the custodian and whitelisted
+      const claim = await ctx.program.account.thirdPartyUser.fetch(thirdPartyUserPda(user.publicKey));
+      assert.strictEqual(claim.agent.toString(), custodian.publicKey.toString());
+      const status = await ctx.program.account.userStatus.fetch(userStatusPda(user.publicKey));
+      assert.equal(JSON.stringify(status.status), JSON.stringify({ whitelisted: {} }));
+
+      // the deposit minted pool tokens to the user
+      assert.isAbove(await ctx.tokenBalance(userATA), 0, "user should hold pool tokens");
+
+      // the whitelisting event carries the custodian as the KYC attestation
+      await assertEvent(ctx.program, sig, "thirdPartyWhitelistingStatusChanged", {
+        user: user.publicKey,
+        agent: custodian.publicKey,
+        oldStatus: { none: {} },
+        newStatus: { whitelisted: {} },
+      });
+
+      // a subsequent deposit needs only the plain deposit instruction
+      await ctx.deposit(user, 1 * LAMPORTS_PER_SOL, userATA);
+
+      // re-sending the onboarding instruction for an onboarded user fails: the ThirdPartyUser PDA exists
+      await expectError(
+        ctx.program.methods
+          .thirdPartyAddUserToWhitelist(user.publicKey)
+          .accountsPartial({ signer: custodian.publicKey })
+          .signers([custodian])
+          .rpc(),
+        "already in use"
+      );
+      const stillOwned = await ctx.program.account.thirdPartyUser.fetch(thirdPartyUserPda(user.publicKey));
+      assert.strictEqual(stillOwned.agent.toString(), custodian.publicKey.toString());
+    });
+
+    it("The atomic onboarding-and-deposit reverts entirely when paused", async () => {
+      await ctx.pause();
+
+      await expectError(
+        ctx.provider.sendAndConfirm(new Transaction().add(await onboardIx(), await depositIx(5 * LAMPORTS_PER_SOL)), [custodian, user]),
+        "ContractPaused"
       );
 
-    // the amount of pool tokens to withdraw
-    const withdrawAmount = 1.1 * LAMPORTS_PER_SOL;
-    const FIVE_SOL = BigInt(5 * LAMPORTS_PER_SOL);
-
-    await moveEpochForward(connection, 1);
-
-    let stakePool = await getStakePool(
-      connection,
-      stakePoolInfo.accounts.stakePoolAccount
-    );
-    let validatorList = await decodeValidatorListAccount(
-      connection,
-      stakePool.validatorList
-    );
-    let firstValidator = validatorList.validators[0];
-    let stakerBalancePreRewards = stakePool.totalLamports;
-    assert(
-      firstValidator.transient_stake_lamports ==
-        FIVE_SOL + BigInt(stakeAccountRent)
-    );
-    assert(
-      firstValidator.active_stake_lamports <= BigInt(2 * LAMPORTS_PER_SOL)
-    ); // ONE SOL + rent + some rewards
-
-    // update the stake pool validator list
-    await updateValidatorListBalance(
-      validatorVoteAccount,
-      stakePoolInfo.accounts.stakePoolAccount,
-      stakePoolInfo.accounts.withdrawAuthorityAccount,
-      stakePoolInfo.accounts.validatorListAccount,
-      stakePoolInfo.accounts.reserveStakeAccount
-    );
-
-    // update the stake pool total stake balance
-    await updatePoolStakeBalance(
-      stakePoolInfo.accounts.stakePoolAccount,
-      stakePoolInfo.accounts.withdrawAuthorityAccount,
-      stakePoolInfo.accounts.validatorListAccount,
-      stakePoolInfo.accounts.reserveStakeAccount,
-      stakePoolInfo.accounts.poolMintAccount,
-      stakePoolInfo.accounts.feesTokenAccount
-    );
-
-    let preBalanceValidator = firstValidator.active_stake_lamports;
-    validatorList = await decodeValidatorListAccount(
-      connection,
-      stakePool.validatorList
-    );
-    firstValidator = validatorList.validators[0];
-    stakePool = await getStakePool(
-      connection,
-      stakePoolInfo.accounts.stakePoolAccount
-    );
-
-    const rewards = stakePool.totalLamports - stakerBalancePreRewards;
-    assert(firstValidator.transient_stake_lamports == BigInt(0));
-
-    const current_stake: bigint =
-      BigInt(FIVE_SOL) + BigInt(rewards) + BigInt(preBalanceValidator);
-    assert(BigInt(firstValidator.active_stake_lamports) == current_stake);
-
-    const newStakeAccount = web3.Keypair.generate();
-
-    const createAccountIx = SystemProgram.createAccount({
-      fromPubkey: user.publicKey,
-      newAccountPubkey: newStakeAccount.publicKey,
-      lamports: stakeAccountRent,
-      space: StakeProgram.space,
-      programId: StakeProgram.programId,
+      // the whole transaction reverted: no whitelisted-but-not-deposited residue
+      await assertAccountClosed(ctx.program.account.thirdPartyUser.fetch(thirdPartyUserPda(user.publicKey)), "ThirdPartyUser claim");
     });
-
-    const tx = new Transaction().add(createAccountIx);
-
-    await provider.sendAndConfirm(tx, [newStakeAccount, user], {
-      commitment: "confirmed",
-    });
-
-    const [validatorStakeAccount] = PublicKey.findProgramAddressSync(
-      [
-        firstValidator.vote_account_address.toBuffer(),
-        stakePoolInfo.accounts.stakePoolAccount.toBuffer(),
-      ],
-      STAKE_POOL_PROGRAM_ID
-    );
-
-    const stakerBalance = await connection.getBalance(validatorStakeAccount);
-    const userPoolTokenPreBalance = await connection.getTokenAccountBalance(
-      userPoolTokenATA
-    );
-    const sharePricePre = await getStakePoolSharePrice(
-      connection,
-      stakePoolInfo.accounts.stakePoolAccount
-    );
-
-    // construct the WithdrawSol instruction
-    const withdrawStakeIx = new TransactionInstruction({
-      programId: STAKE_POOL_PROGRAM_ID,
-      keys: [
-        {
-          pubkey: stakePoolInfo.accounts.stakePoolAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: stakePoolInfo.accounts.validatorListAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: stakePoolInfo.accounts.withdrawAuthorityAccount,
-          isSigner: false,
-          isWritable: false,
-        }, // Stake pool withdraw authority
-        {
-          pubkey: validatorStakeAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Validator or reserve stake account to split
-        {
-          pubkey: newStakeAccount.publicKey,
-          isSigner: false,
-          isWritable: true,
-        },
-        { pubkey: user.publicKey, isSigner: false, isWritable: false },
-        { pubkey: user.publicKey, isSigner: true, isWritable: false },
-        { pubkey: userPoolTokenATA, isSigner: false, isWritable: true },
-        {
-          pubkey: stakePoolInfo.accounts.feesTokenAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: stakePoolInfo.accounts.poolMintAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: web3.SYSVAR_CLOCK_PUBKEY,
-          isSigner: false,
-          isWritable: false,
-        },
-        { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-        { pubkey: StakeProgram.programId, isSigner: false, isWritable: false },
-      ],
-      data: Buffer.concat([
-        Buffer.from(Uint8Array.of(10)), // Instruction index for WithdrawStake
-        new BN(withdrawAmount).toArrayLike(Buffer, "le", 8), // Withdraw amount (u64)
-      ]),
-    });
-
-    // send the WithdrawStake transaction
-    const transaction = new Transaction().add(withdrawStakeIx);
-    const txHash = await provider.sendAndConfirm(transaction, [user]);
-    assert.ok(txHash);
-
-    // the amount of stake withdrawn should be the amount of pool tokens withdrawn * the share price
-    const sharePrice = await getStakePoolSharePrice(
-      connection,
-      stakePoolInfo.accounts.stakePoolAccount
-    );
-    const expectedStakeAmountWithdrawn = Math.floor(
-      withdrawAmount * sharePricePre
-    );
-
-    // verify that the share price didn't change significantly after the withdrawal
-    assert(Math.abs(sharePrice - sharePricePre) < 0.000000001);
-
-    // verify that the validator stake account balance decreased by the expected amount
-    const newStakerBalance = await connection.getBalance(validatorStakeAccount);
-
-    const stakerDifference = stakerBalance - newStakerBalance;
-    // account for 1% withdrawal fee
-    let fees = Math.round(
-      (expectedStakeAmountWithdrawn *
-        Number(stakePoolInfo.stakePool.stakeWithdrawalFee.numerator)) /
-        Number(stakePoolInfo.stakePool.stakeWithdrawalFee.denominator)
-    );
-    assert.equal(
-      BigInt(Math.floor(stakerDifference)) + BigInt(fees),
-      BigInt(Math.floor(expectedStakeAmountWithdrawn))
-    );
-
-    // verify that user pool tokens were burned
-    const userPoolTokenBalance = await connection.getTokenAccountBalance(
-      userPoolTokenATA
-    );
-    const userPoolTokenDiff =
-      Number(userPoolTokenPreBalance.value.amount) -
-      Number(userPoolTokenBalance.value.amount);
-    assert.equal(userPoolTokenDiff, withdrawAmount);
-
-    // verify that the new stake account received the withdrawn stake
-    const newStakeBalance = await connection.getBalance(
-      newStakeAccount.publicKey
-    );
-    assert.equal(
-      newStakeBalance,
-      expectedStakeAmountWithdrawn - Number(fees) + stakeAccountRent
-    );
-
-    // deactive and withdraw the stake from the new stake account to the user's account
-    let params: DeactivateStakeParams = {
-      stakePubkey: newStakeAccount.publicKey,
-      authorizedPubkey: user.publicKey,
-    };
-    let deactivateTx = StakeProgram.deactivate(params);
-    let deactivateTxConfirmation = await provider.sendAndConfirm(
-      deactivateTx,
-      [user],
-      {
-        commitment: "confirmed",
-      }
-    );
-    assert.ok(deactivateTxConfirmation);
-
-    await moveEpochForward(connection, 2);
-
-    const userBalancePre = await connection.getBalance(user.publicKey);
-    const stakeAccountBalancePre = await connection.getBalance(
-      newStakeAccount.publicKey
-    );
-
-    let withdrawParams: WithdrawStakeParams = {
-      stakePubkey: newStakeAccount.publicKey,
-      authorizedPubkey: user.publicKey,
-      toPubkey: user.publicKey,
-      lamports: Math.floor(stakeAccountBalancePre),
-    };
-    let withdrawTx = StakeProgram.withdraw(withdrawParams);
-
-    let withdrawTxConfirmation = await provider.sendAndConfirm(
-      withdrawTx,
-      [user],
-      {
-        commitment: "confirmed",
-      }
-    );
-    assert.ok(withdrawTxConfirmation);
-
-    assert.equal(
-      await connection.getBalance(user.publicKey),
-      userBalancePre + stakeAccountBalancePre
-    );
-    assert.equal(await connection.getBalance(newStakeAccount.publicKey), 0);
   });
 
+  describe("validator stake", () => {
+    // the seeds the program used to hardcode; seed rotation is covered in stake-seeds.test.ts
+    const seeds = { transientSeed: 0, ephemeralSeed: 0 };
+    let transient: PublicKey;
 
-  it("Withdraw stake when the pool is not updated fails", async () => {
-    // withdraw 10 TruSOL
-    const withdrawAmountTruSOL = 10 * LAMPORTS_PER_SOL;
-    const newStakeAccount = web3.Keypair.generate();
-
-    const sharePricePre = await getStakePoolSharePrice(
-      connection,
-      stakePoolInfo.accounts.stakePoolAccount
-    );
-
-    // verify that the reserve account has enough SOL for this withdrawal
-    const withdrawAmountSOL = withdrawAmountTruSOL * sharePricePre;
-    assert(withdrawAmountSOL < await connection.getBalance(stakePoolInfo.accounts.reserveStakeAccount) + 2 * LAMPORTS_PER_SOL)
-
-    // create a new stake account for the withdrawn stake
-    const createAccountIx = SystemProgram.createAccount({
-      fromPubkey: user.publicKey,
-      newAccountPubkey: newStakeAccount.publicKey,
-      lamports: await connection.getMinimumBalanceForRentExemption(
-        StakeProgram.space
-      ),
-      space: StakeProgram.space,
-      programId: StakeProgram.programId,
+    beforeEach(async () => {
+      await ctx.whitelist(user.publicKey);
+      await ctx.deposit(user, 10 * LAMPORTS_PER_SOL, userATA);
+      transient = ctx.transientAt(0);
     });
 
-    await provider.sendAndConfirm(
-      new Transaction().add(createAccountIx), [newStakeAccount, user], {
-      commitment: "confirmed",
+    it("Non stake-manager trying to increase validator stake fails", async () => {
+      // the stake_manager PDA derived from this user does not exist
+      await expectError(ctx.increaseStake(1 * LAMPORTS_PER_SOL, seeds, user), "AccountNotInitialized");
     });
 
-    // construct the WithdrawSol instruction
-    const withdrawStakeIx = new TransactionInstruction({
-      programId: STAKE_POOL_PROGRAM_ID,
-      keys: [
-        {
-          pubkey: stakePoolInfo.accounts.stakePoolAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: stakePoolInfo.accounts.validatorListAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: stakePoolInfo.accounts.withdrawAuthorityAccount,
-          isSigner: false,
-          isWritable: false,
-        }, // Stake pool withdraw authority
-        {
-          pubkey: stakePoolInfo.accounts.reserveStakeAccount,
-          isSigner: false,
-          isWritable: true,
-        }, // Validator or reserve stake account to split
-        {
-          pubkey: newStakeAccount.publicKey,
-          isSigner: false,
-          isWritable: true,
-        },
-        { pubkey: user.publicKey, isSigner: false, isWritable: false },
-        { pubkey: user.publicKey, isSigner: true, isWritable: false },
-        { pubkey: userPoolTokenATA, isSigner: false, isWritable: true },
-        {
-          pubkey: stakePoolInfo.accounts.feesTokenAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: stakePoolInfo.accounts.poolMintAccount,
-          isSigner: false,
-          isWritable: true,
-        },
-        {
-          pubkey: web3.SYSVAR_CLOCK_PUBKEY,
-          isSigner: false,
-          isWritable: false,
-        },
-        { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-        { pubkey: StakeProgram.programId, isSigner: false, isWritable: false },
-      ],
-      data: Buffer.concat([
-        Buffer.from(Uint8Array.of(10)), // Instruction index for WithdrawStake
-        new BN(withdrawAmountTruSOL).toArrayLike(Buffer, "le", 8),
-      ]),
+    it("Stake-manager increases validator stake", async () => {
+      const reserveBalancePre = await ctx.balance(ctx.pool.reserveStakeAccount);
+      assert.equal(await ctx.balance(transient), 0, "no transient stake before the increase");
+
+      const amount = 3 * LAMPORTS_PER_SOL;
+      const sig = await ctx.increaseStake(amount, seeds);
+      await assertEvent(ctx.program, sig, "validatorStakeIncreased", { validator: ctx.voteAccount, amount: new BN(amount) });
+
+      // the stake and the transient account's rent moved from the reserve to the transient
+      assert.equal(await ctx.balance(transient), amount + ctx.stakeRent);
+      assert.equal(await ctx.balance(ctx.pool.reserveStakeAccount), reserveBalancePre - amount - ctx.stakeRent);
     });
 
-    // simulate the WithdrawStake transaction
-    const transaction = new Transaction().add(withdrawStakeIx);
+    it("Increases validator stake again in the same epoch", async () => {
+      await ctx.increaseStake(3 * LAMPORTS_PER_SOL, seeds);
+      const reserveBalancePre = await ctx.balance(ctx.pool.reserveStakeAccount);
+      const transientBalancePre = await ctx.balance(transient);
 
-    const { blockhash } = await connection.getLatestBlockhash("confirmed");
-    transaction.recentBlockhash = blockhash;
-    transaction.feePayer = user.publicKey;
-    transaction.sign(user);
+      const amount = 2 * LAMPORTS_PER_SOL;
+      const sig = await ctx.increaseStake(amount, seeds);
+      await assertEvent(ctx.program, sig, "validatorStakeIncreased", { validator: ctx.voteAccount, amount: new BN(amount) });
 
-    try {
-      await provider.simulate(transaction);
-      throw new Error("WithdrawStake should fail");
-    } catch (e) {
-      // verify that the tx failed because the pool was not updated
-      const withdrawError = e.simulationResponse.logs.some((log: string) =>
-        log.includes("Error: First update old validator stake account balances and then pool stake balance")
+      // the ephemeral stake carried its own rent into the transient
+      assert.equal(await ctx.balance(transient), transientBalancePre + amount + ctx.stakeRent);
+      assert.equal(await ctx.balance(ctx.pool.reserveStakeAccount), reserveBalancePre - amount - ctx.stakeRent);
+    });
+
+    it("Stake-manager increases validator stake whose stake is active", async () => {
+      // the validator stake added with the pool is active from the next epoch
+      await ctx.moveEpochForwardAndUpdatePool();
+
+      const amount = 3 * LAMPORTS_PER_SOL;
+      await ctx.increaseStake(amount, seeds);
+      assert.equal(Number((await ctx.validatorInfo()).transient_stake_lamports), amount + ctx.stakeRent);
+    });
+
+    it("Increasing validator stake fails once the validator stake is deactivating or inactive", async () => {
+      await ctx.moveEpochForwardAndUpdatePool();
+      // what the permissionless DeactivateDelinquent does to a validator delinquent for 5 epochs
+      ctx.client.deactivateStake(ctx.validatorStakeAccount);
+      const reserveBalancePre = await ctx.balance(ctx.pool.reserveStakeAccount);
+
+      await expectError(ctx.increaseStake(3 * LAMPORTS_PER_SOL, seeds), "ValidatorStakeNotActive");
+      assert.equal(Number((await ctx.validatorInfo()).transient_stake_lamports), 0, "no transient stake was created");
+      assert.equal(await ctx.balance(transient), 0, "no transient stake account was created");
+      assert.equal(await ctx.balance(ctx.pool.reserveStakeAccount), reserveBalancePre, "the reserve is untouched");
+
+      // with no transient that cannot merge, the next epoch's merge-mode update goes through
+      await ctx.moveEpochForwardAndUpdatePool();
+      assert.equal((await ctx.stakePool()).lastUpdateEpoch.toString(), ctx.epoch().toString());
+
+      // the validator stake is now inactive, and increases on it are still rejected
+      await expectError(ctx.increaseStake(3 * LAMPORTS_PER_SOL, seeds), "ValidatorStakeNotActive");
+    });
+
+    it("Increasing validator stake fails when another active stake account stands in for a deactivated validator stake", async () => {
+      await ctx.moveEpochForwardAndUpdatePool();
+
+      // a stake account of the user's own: stake-program owned, delegated to the same validator, not deactivating
+      const substitute = Keypair.generate();
+      await ctx.send(
+        [
+          ...StakeProgram.createAccount({
+            fromPubkey: user.publicKey,
+            stakePubkey: substitute.publicKey,
+            authorized: new Authorized(user.publicKey, user.publicKey),
+            lamports: 5 * LAMPORTS_PER_SOL,
+          }).instructions,
+          ...StakeProgram.delegate({ stakePubkey: substitute.publicKey, authorizedPubkey: user.publicKey, votePubkey: ctx.voteAccount }).instructions,
+        ],
+        [user, substitute]
       );
-      assert.ok(withdrawError);
-    }
+      ctx.client.deactivateStake(ctx.validatorStakeAccount);
+
+      // it passes the Staker's check, and the Stake Pool rejects it: InvalidStakeAccountAddress (0xf)
+      const { transientSeed, ephemeralSeed } = await ctx.resolveSeeds(seeds);
+      await expectError(
+        ctx.program.methods
+          .increaseValidatorStake(new BN(LAMPORTS_PER_SOL), transientSeed, ephemeralSeed)
+          .accounts({
+            ...ctx.rebalanceAccounts(transientSeed, ephemeralSeed),
+            validatorStakeAccount: substitute.publicKey,
+          })
+          .signers([ctx.stakeManager])
+          .rpc(),
+        0xf
+      );
+      assert.equal(Number((await ctx.validatorInfo()).transient_stake_lamports), 0, "no transient stake was created");
+    });
+
+    it("Transitions all transient stake to active stake", async () => {
+      await ctx.increaseStake(3 * LAMPORTS_PER_SOL, seeds);
+      await ctx.increaseStake(2 * LAMPORTS_PER_SOL, seeds);
+      const transientBalancePre = await ctx.balance(transient);
+      const stakeBalancePre = await ctx.balance(ctx.validatorStakeAccount);
+
+      // the next epoch's maintenance merges the activated transient into the validator stake
+      await ctx.moveEpochForwardAndUpdatePool();
+
+      assert.equal(await ctx.balance(ctx.validatorStakeAccount), stakeBalancePre + transientBalancePre - ctx.stakeRent);
+      assert.equal(await ctx.balance(transient), 0, "the transient stake account is gone");
+    });
+
+    it("Non stake-manager trying to decrease validator stake fails", async () => {
+      await ctx.increaseStake(5 * LAMPORTS_PER_SOL, seeds);
+      await ctx.moveEpochForwardAndUpdatePool();
+      await expectError(ctx.decreaseStake(2 * LAMPORTS_PER_SOL, seeds, user), "AccountNotInitialized");
+    });
+
+    it("Decreases validator stake", async () => {
+      await ctx.increaseStake(5 * LAMPORTS_PER_SOL, seeds);
+      await ctx.moveEpochForwardAndUpdatePool();
+      const stakeBalancePre = await ctx.balance(ctx.validatorStakeAccount);
+      assert.equal(await ctx.balance(transient), 0);
+
+      const amount = 2 * LAMPORTS_PER_SOL;
+      const sig = await ctx.decreaseStake(amount, seeds);
+      await assertEvent(ctx.program, sig, "validatorStakeDecreased", { validator: ctx.voteAccount, amount: new BN(amount) });
+
+      // the stake left the validator and is deactivating in the transient, with its own rent
+      assert.equal(await ctx.balance(ctx.validatorStakeAccount), stakeBalancePre - amount);
+      assert.equal(await ctx.balance(transient), amount + ctx.stakeRent);
+    });
+
+    it("Decreasing additional stake in the same epoch fails", async () => {
+      await ctx.increaseStake(5 * LAMPORTS_PER_SOL, seeds);
+      await ctx.moveEpochForwardAndUpdatePool();
+      await ctx.decreaseStake(2 * LAMPORTS_PER_SOL, seeds);
+
+      // the deactivating transient cannot be merged into until it has settled
+      const { transientSeed, ephemeralSeed } = await ctx.resolveSeeds(seeds);
+      await expectError(
+        ctx.program.methods
+          .decreaseValidatorStake(new BN(1 * LAMPORTS_PER_SOL), transientSeed, ephemeralSeed)
+          .accounts(ctx.rebalanceAccounts(transientSeed, ephemeralSeed))
+          .simulate(),
+        "stake account with transient stake cannot be merged"
+      );
+    });
+
+    it("Decreases the remaining validator stake in the next epoch", async () => {
+      await ctx.increaseStake(5 * LAMPORTS_PER_SOL, seeds);
+      await ctx.moveEpochForwardAndUpdatePool();
+      await ctx.decreaseStake(2 * LAMPORTS_PER_SOL, seeds);
+      // the deactivating transient settles into the reserve
+      await ctx.moveEpochForwardAndUpdatePool();
+
+      // decrease everything above the validator minimum of 1 SOL + rent
+      const stakeBalancePre = await ctx.balance(ctx.validatorStakeAccount);
+      const maxDecrease = stakeBalancePre - 1 * LAMPORTS_PER_SOL - ctx.stakeRent;
+      const sig = await ctx.decreaseStake(maxDecrease, seeds);
+      await assertEvent(ctx.program, sig, "validatorStakeDecreased", { validator: ctx.voteAccount, amount: new BN(maxDecrease) });
+
+      assert.equal(await ctx.balance(transient), maxDecrease + ctx.stakeRent);
+      assert.equal(await ctx.balance(ctx.validatorStakeAccount), stakeBalancePre - maxDecrease);
+    });
   });
-  
 });

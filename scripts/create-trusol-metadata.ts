@@ -32,7 +32,7 @@ anchor.setProvider(provider);
 console.log("manager:", manager_keypair.publicKey.toBase58());
 
 // A script to create the metadata for the TruSOL token
-// usage: yarn create-trusol-metadata
+// usage: just create-trusol-metadata
 async function main() {
 
   // create the pool token metadata instruction

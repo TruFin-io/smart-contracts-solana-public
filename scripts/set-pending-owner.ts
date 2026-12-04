@@ -19,7 +19,7 @@ anchor.setProvider(provider);
 
 
 // A script to set the new pending owner of the staker program.
-// usage: yarn set-pending-owner <new_pending_manager>
+// usage: just set-pending-owner <new_pending_manager>
 async function main() {
 
   // parse arguments
@@ -27,7 +27,7 @@ async function main() {
 
   const new_pending_owner = args.length === 1 && new PublicKey(args[0]);
   if (!new_pending_owner) {
-    console.error("Usage: yarn set-pending-owner <new_pending_owner>");
+    console.error("Usage: just set-pending-owner <new_pending_owner>");
     process.exit(1);
   }
 

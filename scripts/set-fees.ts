@@ -29,13 +29,13 @@ const provider = new AnchorProvider(connection, new Wallet(owner_keypair), { com
 anchor.setProvider(provider);
 
 // A script to set the fees on the stake pool.
-// usage: yarn set-fees epoch|sol-deposit||stake-withdrawal <numerator> <denominator>
+// usage: just set-fees epoch|sol-deposit|stake-withdrawal <numerator> <denominator>
 async function main() {
 
   // parse arguments
   const args = process.argv.slice(2);
   if (args.length !== 3) {
-    console.error("Usage: set-fees epoch|sol-deposit||stake-withdrawal <numerator> <denominator>");
+    console.error("Usage: set-fees epoch|sol-deposit|stake-withdrawal <numerator> <denominator>");
     process.exit(1);
   }
 

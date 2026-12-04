@@ -24,14 +24,14 @@ const provider = new AnchorProvider(
 anchor.setProvider(provider);
 
 // A script to whitelist a user
-// usage: yarn whitelist-user <user_address>
+// usage: just whitelist-user <user_address>
 async function main() {
 
   // parse arguments
   const args = process.argv.slice(2);
   const user = args.length === 1 && new PublicKey(args[0])
   if (!user) {
-    console.error("Usage: yarn whitelist-user <user_address>");
+    console.error("Usage: just whitelist-user <user_address>");
     process.exit(1);
   }
 

@@ -30,4 +30,6 @@ pub enum ErrorCode {
     CannotClearBlacklistedUser,
     #[msg("An agent cannot remove themselves")]
     CannotRemoveSelf,
+    #[msg("Validator stake is missing, deactivating or inactive")]
+    ValidatorStakeNotActive,
 }

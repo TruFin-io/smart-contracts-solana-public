@@ -19,14 +19,14 @@ const provider = new AnchorProvider(
 );
 
 // A script to check if an address is the stake manager
-// usage: yarn is-stake-manager <address>
+// usage: just is-stake-manager <address>
 async function main() {
 
   // parse arguments
   const args = process.argv.slice(2);
   const user = args.length === 1 && new PublicKey(args[0])
   if (!user) {
-    console.error("Usage: yarn is-stake-manager <address>");
+    console.error("Usage: just is-stake-manager <address>");
     process.exit(1);
   }
   // derive the stake manager PDA

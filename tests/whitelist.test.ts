@@ -1,411 +1,386 @@
-import * as anchor from "@coral-xyz/anchor";
-import { fetchEvent, getEvent, initStaker, requestAirdrop, setupConfirmedProvider} from "./helpers";
-import { assert } from "chai";
+/**
+ * Whitelisting: the agents who manage it, the user statuses they set, and the third-party agents
+ * (custodians) who may onboard users of their own. None of this needs a stake pool; the atomic
+ * third-party onboarding + deposit flow lives in staking.test.ts.
+ */
 import { Keypair, PublicKey } from "@solana/web3.js";
-import { Staker } from "../target/types/staker";
+import { assert } from "chai";
+import { TestContext, assertAccountClosed, assertEvent, expectError } from "./litesvm";
 
-describe("Whitelist", () => {
-
-  const provider = setupConfirmedProvider();
-
-  let program: anchor.Program<Staker>;
+describe("whitelist", () => {
+  let ctx: TestContext;
   let user: Keypair;
   let agent: Keypair;
 
-  before(async () => {
-    anchor.setProvider(provider);
-    user = Keypair.generate();
-    agent = Keypair.generate();
-    program = await initStaker(provider.wallet.publicKey, provider.wallet.publicKey);
+  const agentPda = (agent: PublicKey) =>
+    PublicKey.findProgramAddressSync([Buffer.from("agent"), agent.toBuffer()], ctx.program.programId)[0];
+  const userStatusPda = (user: PublicKey) =>
+    PublicKey.findProgramAddressSync([Buffer.from("user"), user.toBuffer()], ctx.program.programId)[0];
+  const thirdPartyAgentPda = (agent: PublicKey) =>
+    PublicKey.findProgramAddressSync([Buffer.from("third_party_agent"), agent.toBuffer()], ctx.program.programId)[0];
+  const thirdPartyUserPda = (user: PublicKey) =>
+    PublicKey.findProgramAddressSync([Buffer.from("third_party_user"), user.toBuffer()], ctx.program.programId)[0];
+
+  const status = async (user: PublicKey) => JSON.stringify((await ctx.program.account.userStatus.fetch(userStatusPda(user))).status);
+
+  beforeEach(async () => {
+    ctx = await TestContext.create();
+    user = ctx.createUser();
+    agent = ctx.createUser();
   });
 
+  describe("agents", () => {
+    it("Can add an agent", async () => {
+      const sig = await ctx.addAgent(agent.publicKey);
+      await assertEvent(ctx.program, sig, "agentAdded", { newAgent: agent.publicKey });
+      assert.ok(await ctx.program.account.agent.fetch(agentPda(agent.publicKey)), "Agent account should exist");
+    });
 
-  it("Can add an agent", async () => {
-    const tx = await program.methods.addAgent(agent.publicKey).transaction();
+    it("Adding an existing agent fails", async () => {
+      await ctx.addAgent(agent.publicKey);
+      // the agent PDA already exists, so `init` fails in the system program (custom error 0x0)
+      await expectError(ctx.addAgent(agent.publicKey), 0);
+    });
 
-    const event = await fetchEvent(program, tx, 1);
-
-    assert.strictEqual(event.name, "agentAdded");
-    assert.strictEqual(
-      event.data.newAgent.toString(),
-      agent.publicKey.toString()
-    );
-
-    // check agent is now added
-    const [agent_address] = PublicKey.findProgramAddressSync(
-      [Buffer.from("agent"), agent.publicKey.toBuffer()],
-      program.programId
-    );
-    const new_agent = await program.account.agent.fetch(agent_address);
-    assert.ok(new_agent, "Agent account should exist");
-  });
-
-  it("Adding an existing agent fails", async () => {
-    try {
-      await program.methods.addAgent(agent.publicKey).rpc();
-      throw new Error("Adding an existing agent should fail");
-    } catch (e) {
-      // 0x00 code reflects that an account already exists
-      assert.strictEqual(
-        e.transactionMessage,
-        "Transaction simulation failed: Error processing Instruction 0: custom program error: 0x0"
+    it("Non-agent adding an agent fails", async () => {
+      // the target is an existing agent: the signer's agent account is checked before the `init` collision
+      await ctx.addAgent(agent.publicKey);
+      await expectError(
+        ctx.program.methods.addAgent(agent.publicKey).accounts({ signer: user.publicKey }).signers([user]).rpc(),
+        "AccountNotInitialized"
       );
-    }
-  });
+    });
 
-  it("Non-agent adding an existing agent fails", async () => {
-    try {
-      await program.methods
-        .addAgent(agent.publicKey)
-        .accounts({
-          signer: user.publicKey,
-        })
-        .signers([user])
-        .rpc();
-      throw new Error("Non-agent adding an existing agent should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "AccountNotInitialized");
-    }
-  });
+    it("Can remove an agent", async () => {
+      await ctx.addAgent(agent.publicKey);
+      const sig = await ctx.removeAgent(agent.publicKey);
+      await assertEvent(ctx.program, sig, "agentRemoved", { removedAgent: agent.publicKey });
+      await assertAccountClosed(ctx.program.account.agent.fetch(agentPda(agent.publicKey)), "removed agent");
+    });
 
-  it("Can remove an agent", async () => {
-    const tx = await program.methods.removeAgent(agent.publicKey).transaction();
+    it("Removing a non-existent agent fails", async () => {
+      await expectError(ctx.removeAgent(agent.publicKey), "AccountNotInitialized");
+    });
 
-    const event = await fetchEvent(program, tx, 0);
-
-    assert.strictEqual(event.name, "agentRemoved");
-    assert.strictEqual(
-      event.data.removedAgent.toString(),
-      agent.publicKey.toString()
-    );
-
-    // check agent does not exist
-    const [agent_address] = PublicKey.findProgramAddressSync(
-      [Buffer.from("agent"), agent.publicKey.toBuffer()],
-      program.programId
-    );
-    try {
-      await program.account.agent.fetch(agent_address);
-      throw new Error("Agent should not exist");
-    } catch (e) {
-      assert.equal(
-        e,
-        "Error: Account does not exist or has no data " +
-          agent_address.toString()
+    it("Non-agent removing an agent fails", async () => {
+      await ctx.addAgent(agent.publicKey);
+      await expectError(
+        ctx.program.methods.removeAgent(agent.publicKey).accounts({ signer: user.publicKey }).signers([user]).rpc(),
+        "AccountNotInitialized"
       );
-    }
-  });
+    });
 
-  it("Removing a non-existant agent fails", async () => {
-    try {
-      await program.methods.removeAgent(agent.publicKey).rpc();
-      throw new Error("Removing a non-existant agent should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "AccountNotInitialized");
-    }
-  });
+    it("Cannot remove the owner as an agent", async () => {
+      await ctx.addAgent(agent.publicKey);
+      await expectError(
+        ctx.program.methods.removeAgent(ctx.owner.publicKey).accounts({ signer: agent.publicKey }).signers([agent]).rpc(),
+        "CannotRemoveOwner"
+      );
+    });
 
-  it("Non-agent removing an agent fails", async () => {
-    await program.methods.addAgent(agent.publicKey).rpc();
+    it("Agent cannot remove themselves", async () => {
+      await ctx.addAgent(agent.publicKey);
+      await expectError(
+        ctx.program.methods.removeAgent(agent.publicKey).accounts({ signer: agent.publicKey }).signers([agent]).rpc(),
+        "CannotRemoveSelf"
+      );
+      assert.ok(await ctx.program.account.agent.fetch(agentPda(agent.publicKey)), "Agent account should exist");
+    });
 
-    try {
-      await program.methods
-        .removeAgent(agent.publicKey)
-        .accounts({
-          signer: user.publicKey,
-        })
-        .signers([user])
-        .rpc();
-      throw new Error("Non-agent removing an agent should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "AccountNotInitialized");
-    }
-  });
+    it("Agent can remove a different agent", async () => {
+      await ctx.addAgent(agent.publicKey);
+      const other = Keypair.generate();
+      await ctx.addAgent(other.publicKey);
 
-  it("Cannot remove owner as an agent", async () => {
-    try {
-      await program.methods
-        .removeAgent(provider.wallet.publicKey)
-        .accounts({
-          signer: agent.publicKey,
-        })
+      const sig = await ctx.program.methods
+        .removeAgent(other.publicKey)
+        .accounts({ signer: agent.publicKey })
         .signers([agent])
         .rpc();
-      throw new Error("Removing owner should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "CannotRemoveOwner");
-    }
-  });
+      await assertEvent(ctx.program, sig, "agentRemoved", { removedAgent: other.publicKey });
+      assert.isNull(await ctx.connection.getAccountInfo(agentPda(other.publicKey)), "Removed agent account should not exist");
+    });
 
-  it("Agent cannot remove themselves", async () => {
-    try {
-      await program.methods
-        .removeAgent(agent.publicKey)
-        .accounts({
-          signer: agent.publicKey,
-        })
-        .signers([agent])
+    it("New owner is a protected agent after an ownership transfer", async () => {
+      await ctx.addAgent(agent.publicKey);
+
+      // transfer ownership to a key that is not an agent yet
+      const newOwner = ctx.createUser(1);
+      await ctx.program.methods.setPendingOwner(newOwner.publicKey).rpc();
+      await ctx.program.methods.claimOwnership().accounts({ pendingOwner: newOwner.publicKey }).signers([newOwner]).rpc();
+
+      // the new owner's agent account cannot be removed
+      await expectError(
+        ctx.program.methods.removeAgent(newOwner.publicKey).accounts({ signer: agent.publicKey }).signers([agent]).rpc(),
+        "CannotRemoveOwner"
+      );
+
+      // the former owner is still an agent and cannot remove themselves
+      await expectError(ctx.removeAgent(ctx.owner.publicKey), "CannotRemoveSelf");
+
+      // the new owner can remove the former owner as an agent
+      await ctx.program.methods
+        .removeAgent(ctx.owner.publicKey)
+        .accounts({ signer: newOwner.publicKey })
+        .signers([newOwner])
         .rpc();
-      throw new Error("Agent removing themselves should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "CannotRemoveSelf");
-    }
+      assert.isNull(await ctx.connection.getAccountInfo(agentPda(ctx.owner.publicKey)), "Former owner's agent account should not exist");
 
-    // check agent still exists
-    const [agent_address] = PublicKey.findProgramAddressSync(
-      [Buffer.from("agent"), agent.publicKey.toBuffer()],
-      program.programId
-    );
-    const agent_account = await program.account.agent.fetch(agent_address);
-    assert.ok(agent_account, "Agent account should exist");
-  });
-
-  it("Agent can remove a different agent", async () => {
-    const other_agent = Keypair.generate();
-    await program.methods.addAgent(other_agent.publicKey).rpc();
-
-    const txHash = await program.methods
-      .removeAgent(other_agent.publicKey)
-      .accounts({
-        signer: agent.publicKey,
-      })
-      .signers([agent])
-      .rpc();
-
-    const event = await getEvent(program, txHash, "agentRemoved");
-    assert.strictEqual(
-      event.data.removedAgent.toString(),
-      other_agent.publicKey.toString()
-    );
-
-    // check removed agent does not exist
-    const [other_agent_address] = PublicKey.findProgramAddressSync(
-      [Buffer.from("agent"), other_agent.publicKey.toBuffer()],
-      program.programId
-    );
-    const other_agent_info = await provider.connection.getAccountInfo(
-      other_agent_address
-    );
-    assert.isNull(other_agent_info, "Removed agent account should not exist");
-  });
-
-  it("New owner is a protected agent after an ownership transfer", async () => {
-    // transfer ownership to a key that is not an agent yet
-    const new_owner = Keypair.generate();
-    await requestAirdrop(provider.connection, new_owner.publicKey, 1);
-    await program.methods.setPendingOwner(new_owner.publicKey).rpc();
-    await program.methods
-      .claimOwnership()
-      .accounts({
-        pendingOwner: new_owner.publicKey,
-      })
-      .signers([new_owner])
-      .rpc();
-
-    // the new owner's agent account cannot be removed
-    try {
-      await program.methods
-        .removeAgent(new_owner.publicKey)
-        .accounts({
-          signer: agent.publicKey,
-        })
-        .signers([agent])
+      // handing ownership back makes the original owner an agent again
+      await ctx.program.methods
+        .setPendingOwner(ctx.owner.publicKey)
+        .accountsPartial({ owner: newOwner.publicKey })
+        .signers([newOwner])
         .rpc();
-      throw new Error("Removing the new owner should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "CannotRemoveOwner");
-    }
-
-    // the former owner is still an agent and cannot remove themselves
-    try {
-      await program.methods.removeAgent(provider.wallet.publicKey).rpc();
-      throw new Error("Former owner removing themselves should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "CannotRemoveSelf");
-    }
-
-    // the new owner can remove the former owner as an agent
-    await program.methods
-      .removeAgent(provider.wallet.publicKey)
-      .accounts({
-        signer: new_owner.publicKey,
-      })
-      .signers([new_owner])
-      .rpc();
-    const [former_owner_agent_address] = PublicKey.findProgramAddressSync(
-      [Buffer.from("agent"), provider.wallet.publicKey.toBuffer()],
-      program.programId
-    );
-    assert.isNull(
-      await provider.connection.getAccountInfo(former_owner_agent_address),
-      "Former owner's agent account should not exist"
-    );
-
-    // restore ownership for the remaining tests, which makes the original owner an agent again
-    await program.methods
-      .setPendingOwner(provider.wallet.publicKey)
-      .accountsPartial({
-        owner: new_owner.publicKey,
-      })
-      .signers([new_owner])
-      .rpc();
-    await program.methods
-      .claimOwnership()
-      .accounts({
-        pendingOwner: provider.wallet.publicKey,
-      })
-      .rpc();
-    const owner_agent = await program.account.agent.fetch(
-      former_owner_agent_address
-    );
-    assert.ok(owner_agent, "Owner's agent account should exist");
+      await ctx.program.methods.claimOwnership().accounts({ pendingOwner: ctx.owner.publicKey }).rpc();
+      assert.ok(await ctx.program.account.agent.fetch(agentPda(ctx.owner.publicKey)), "Owner's agent account should exist");
+    });
   });
 
-  it("Can add a user to the whitelist", async () => {
-    const tx = await program.methods
-      .addUserToWhitelist(user.publicKey)
-      .transaction();
+  describe("users", () => {
+    it("Can add a user to the whitelist", async () => {
+      const sig = await ctx.whitelist(user.publicKey);
+      await assertEvent(ctx.program, sig, "whitelistingStatusChanged", {
+        user: user.publicKey,
+        oldStatus: { none: {} },
+        newStatus: { whitelisted: {} },
+      });
+      assert.equal(await status(user.publicKey), JSON.stringify({ whitelisted: {} }));
+    });
 
-    const event = await fetchEvent(program, tx, 1);
+    it("Adding a whitelisted user to the whitelist fails", async () => {
+      await ctx.whitelist(user.publicKey);
+      await expectError(ctx.whitelist(user.publicKey), "AlreadyWhitelisted");
+    });
 
-    assert.strictEqual(event.name, "whitelistingStatusChanged");
+    it("Can add a user to the blacklist", async () => {
+      await ctx.whitelist(user.publicKey);
+      const sig = await ctx.blacklist(user.publicKey);
+      await assertEvent(ctx.program, sig, "whitelistingStatusChanged", {
+        user: user.publicKey,
+        oldStatus: { whitelisted: {} },
+        newStatus: { blacklisted: {} },
+      });
+      assert.equal(await status(user.publicKey), JSON.stringify({ blacklisted: {} }));
+    });
 
-    assert.strictEqual(event.data.user.toString(), user.publicKey.toString());
+    it("Adding a blacklisted user to the blacklist fails", async () => {
+      await ctx.blacklist(user.publicKey);
+      await expectError(ctx.blacklist(user.publicKey), "AlreadyBlacklisted");
+    });
 
-    assert.ok("none" in event.data.oldStatus);
-    assert.ok("whitelisted" in event.data.newStatus);
+    it("Non-agent adding a user to the blacklist fails", async () => {
+      await expectError(
+        ctx.program.methods.addUserToBlacklist(agent.publicKey).accounts({ signer: user.publicKey }).signers([user]).rpc(),
+        "AccountNotInitialized"
+      );
+    });
 
-    // check user is now added
-    const [user_address] = PublicKey.findProgramAddressSync(
-      [Buffer.from("user"), user.publicKey.toBuffer()],
-      program.programId
-    );
-    const whitelist_user = await program.account.userStatus.fetch(user_address);
-    assert.ok(whitelist_user, "User account should exist");
-    assert.equal(
-      JSON.stringify(whitelist_user.status),
-      JSON.stringify({ whitelisted: {} })
-    );
+    it("Can clear a user's status", async () => {
+      await ctx.blacklist(user.publicKey);
+      const sig = await ctx.clearStatus(user.publicKey);
+      await assertEvent(ctx.program, sig, "whitelistingStatusChanged", {
+        user: user.publicKey,
+        oldStatus: { blacklisted: {} },
+        newStatus: { none: {} },
+      });
+      assert.equal(await status(user.publicKey), JSON.stringify({ none: {} }));
+    });
+
+    it("Clearing the status of a cleared user fails", async () => {
+      await ctx.blacklist(user.publicKey);
+      await ctx.clearStatus(user.publicKey);
+      await expectError(ctx.clearStatus(user.publicKey), "AlreadyCleared");
+    });
+
+    it("Clearing the status of a new user fails", async () => {
+      await expectError(ctx.clearStatus(user.publicKey), "AlreadyCleared");
+    });
+
+    it("Non-agent clearing a user's status fails", async () => {
+      await ctx.whitelist(agent.publicKey);
+      await expectError(
+        ctx.program.methods.clearUserStatus(agent.publicKey).accounts({ signer: user.publicKey }).signers([user]).rpc(),
+        "AccountNotInitialized"
+      );
+    });
   });
 
-  it("Adding a whitelisted user to the whitelist fails", async () => {
-    try {
-      await program.methods.addUserToWhitelist(user.publicKey).rpc();
-      throw new Error("Readding user to whitelist should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "AlreadyWhitelisted");
-    }
+  describe("third-party agents", () => {
+    let custodian: Keypair;
+
+    beforeEach(() => {
+      custodian = ctx.createUser();
+    });
+
+    it("A regular agent can register a third-party agent", async () => {
+      const sig = await ctx.program.methods.addThirdPartyAgent(custodian.publicKey).rpc();
+      await assertEvent(ctx.program, sig, "thirdPartyAgentAdded", { agent: custodian.publicKey });
+      assert.ok(
+        await ctx.program.account.thirdPartyAgent.fetch(thirdPartyAgentPda(custodian.publicKey)),
+        "third-party agent account should exist"
+      );
+    });
+
+    it("A random signer cannot register a third-party agent", async () => {
+      const stranger = ctx.createUser();
+      await expectError(
+        ctx.program.methods
+          .addThirdPartyAgent(Keypair.generate().publicKey)
+          .accountsPartial({ signer: stranger.publicKey })
+          .signers([stranger])
+          .rpc(),
+        "AccountNotInitialized"
+      );
+    });
+
+    it("A third-party agent cannot register another third-party agent", async () => {
+      await ctx.program.methods.addThirdPartyAgent(custodian.publicKey).rpc();
+      // the custodian holds no regular [b"agent", custodian] PDA
+      await expectError(
+        ctx.program.methods
+          .addThirdPartyAgent(Keypair.generate().publicKey)
+          .accountsPartial({ signer: custodian.publicKey })
+          .signers([custodian])
+          .rpc(),
+        "AccountNotInitialized"
+      );
+    });
+
+    it("A regular agent can remove a third-party agent", async () => {
+      await ctx.program.methods.addThirdPartyAgent(custodian.publicKey).rpc();
+      const sig = await ctx.program.methods.removeThirdPartyAgent(custodian.publicKey).rpc();
+      await assertEvent(ctx.program, sig, "thirdPartyAgentRemoved", { agent: custodian.publicKey });
+      await assertAccountClosed(
+        ctx.program.account.thirdPartyAgent.fetch(thirdPartyAgentPda(custodian.publicKey)),
+        "third-party agent account"
+      );
+    });
   });
 
-  it("Can add a user to the blacklist", async () => {
-    const tx = await program.methods
-      .addUserToBlacklist(user.publicKey)
-      .transaction();
+  describe("third-party users", () => {
+    let custodian: Keypair; // a registered third-party agent
+    let custodianB: Keypair; // a second one
 
-    const event = await fetchEvent(program, tx, 0);
+    // the custodian whitelists `user`
+    const onboard = (user: PublicKey, by: Keypair = custodian) =>
+      ctx.program.methods.thirdPartyAddUserToWhitelist(user).accountsPartial({ signer: by.publicKey }).signers([by]).rpc();
 
-    assert.strictEqual(event.name, "whitelistingStatusChanged");
+    beforeEach(async () => {
+      custodian = ctx.createUser();
+      custodianB = ctx.createUser();
+      await ctx.program.methods.addThirdPartyAgent(custodian.publicKey).rpc();
+      await ctx.program.methods.addThirdPartyAgent(custodianB.publicKey).rpc();
+    });
 
-    assert.strictEqual(event.data.user.toString(), user.publicKey.toString());
+    // Eligibility: status == None is the security crux
+    it("Cannot onboard a user already whitelisted by TruFin", async () => {
+      await ctx.whitelist(user.publicKey);
+      await expectError(onboard(user.publicKey), "UserNotEligibleForThirdPartyWhitelisting");
+    });
 
-    assert.ok("whitelisted" in event.data.oldStatus);
-    assert.ok("blacklisted" in event.data.newStatus);
+    it("Cannot onboard a blacklisted user", async () => {
+      await ctx.blacklist(user.publicKey);
+      await expectError(onboard(user.publicKey), "UserNotEligibleForThirdPartyWhitelisting");
+    });
 
-    // check user is now blacklisted
-    const [user_address] = PublicKey.findProgramAddressSync(
-      [Buffer.from("user"), user.publicKey.toBuffer()],
-      program.programId
-    );
-    const blacklist_user = await program.account.userStatus.fetch(user_address);
-    assert.ok(blacklist_user, "User account should exist");
-    assert.equal(
-      JSON.stringify(blacklist_user.status),
-      JSON.stringify({ blacklisted: {} })
-    );
-  });
+    it("Cannot onboard a user already whitelisted by another custodian", async () => {
+      await onboard(user.publicKey, custodian);
+      // init on the existing ThirdPartyUser PDA fails with "already in use"
+      await expectError(onboard(user.publicKey, custodianB), "already in use");
+      // ownership is unchanged: the user is still claimed by custodian A
+      const claim = await ctx.program.account.thirdPartyUser.fetch(thirdPartyUserPda(user.publicKey));
+      assert.strictEqual(claim.agent.toString(), custodian.publicKey.toString());
+    });
 
-  it("Adding a blacklisted user to the blacklist fails", async () => {
-    try {
-      await program.methods.addUserToBlacklist(user.publicKey).rpc();
-      throw new Error("Readding user to blacklist should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "AlreadyBlacklisted");
-    }
-  });
+    // Ownership scoping
+    it("A custodian can manage a user it owns but not one owned by another", async () => {
+      await onboard(user.publicKey, custodian);
 
-  it("Non-agent adding a user to the blacklist fails", async () => {
-    try {
-      await program.methods
-        .addUserToBlacklist(agent.publicKey)
-        .accounts({
-          signer: user.publicKey,
-        })
-        .signers([user])
+      await expectError(
+        ctx.program.methods
+          .thirdPartyAddUserToBlacklist(user.publicKey)
+          .accountsPartial({ signer: custodianB.publicKey })
+          .signers([custodianB])
+          .rpc(),
+        "NotUserOwner"
+      );
+      await expectError(
+        ctx.program.methods
+          .thirdPartyClearUserStatus(user.publicKey)
+          .accountsPartial({ signer: custodianB.publicKey })
+          .signers([custodianB])
+          .rpc(),
+        "NotUserOwner"
+      );
+
+      // the owning custodian can blacklist its own user
+      const sig = await ctx.program.methods
+        .thirdPartyAddUserToBlacklist(user.publicKey)
+        .accountsPartial({ signer: custodian.publicKey })
+        .signers([custodian])
         .rpc();
-      throw new Error("Non-agent adding user to blacklist should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "AccountNotInitialized");
-    }
-  });
+      await assertEvent(ctx.program, sig, "thirdPartyWhitelistingStatusChanged", {
+        agent: custodian.publicKey,
+        newStatus: { blacklisted: {} },
+      });
+      assert.equal(await status(user.publicKey), JSON.stringify({ blacklisted: {} }));
+    });
 
-  it("Can clear a user's status", async () => {
-    const tx = await program.methods
-      .clearUserStatus(user.publicKey)
-      .transaction();
+    // Blacklist override: a regular agent's blacklist beats a custodian
+    it("A custodian cannot lift a TruFin blacklist on a user it owns", async () => {
+      await onboard(user.publicKey, custodian);
+      await ctx.blacklist(user.publicKey);
 
-    const event = await fetchEvent(program, tx, 0);
+      // the custodian cannot clear the blacklist...
+      await expectError(
+        ctx.program.methods
+          .thirdPartyClearUserStatus(user.publicKey)
+          .accountsPartial({ signer: custodian.publicKey })
+          .signers([custodian])
+          .rpc(),
+        "CannotClearBlacklistedUser"
+      );
+      // ...nor re-whitelist: the ThirdPartyUser PDA still exists, so init fails with "already in use"
+      await expectError(onboard(user.publicKey, custodian), "already in use");
+      assert.equal(await status(user.publicKey), JSON.stringify({ blacklisted: {} }));
+    });
 
-    assert.strictEqual(event.name, "whitelistingStatusChanged");
-
-    assert.strictEqual(event.data.user.toString(), user.publicKey.toString());
-
-    assert.ok("blacklisted" in event.data.oldStatus);
-    assert.ok("none" in event.data.newStatus);
-
-    // check user is now blacklisted
-    const [user_address] = PublicKey.findProgramAddressSync(
-      [Buffer.from("user"), user.publicKey.toBuffer()],
-      program.programId
-    );
-    const cleared_user = await program.account.userStatus.fetch(user_address);
-    assert.ok(cleared_user, "User account should exist");
-    assert.equal(
-      JSON.stringify(cleared_user.status),
-      JSON.stringify({ none: {} })
-    );
-  });
-
-  it("Clearing the status of a cleared user fails", async () => {
-    try {
-      await program.methods.clearUserStatus(user.publicKey).rpc();
-      throw new Error("Re-clearing user should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "AlreadyCleared");
-    }
-  });
-
-  it("Clearing the status of a new user fails", async () => {
-    try {
-      await program.methods.clearUserStatus(agent.publicKey).rpc();
-      throw new Error("Re-clearing user should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "AlreadyCleared");
-    }
-  });
-
-  it("Non-agent clearing a user's status fails", async () => {
-    try {
-      await program.methods.addUserToWhitelist(agent.publicKey).rpc();
-      await program.methods
-        .clearUserStatus(agent.publicKey)
-        .accounts({
-          signer: user.publicKey,
-        })
-        .signers([user])
+    // Clear releases the claim and allows clean re-onboarding
+    it("Clearing a user closes its ThirdPartyUser PDA and allows re-onboarding", async () => {
+      await onboard(user.publicKey, custodian);
+      await ctx.program.methods
+        .thirdPartyClearUserStatus(user.publicKey)
+        .accountsPartial({ signer: custodian.publicKey })
+        .signers([custodian])
         .rpc();
-      throw new Error("Non-agent clearing user should fail");
-    } catch (e) {
-      assert.strictEqual(e.error.errorCode.code, "AccountNotInitialized");
-    }
+      assert.equal(await status(user.publicKey), JSON.stringify({ none: {} }));
+      await assertAccountClosed(ctx.program.account.thirdPartyUser.fetch(thirdPartyUserPda(user.publicKey)), "ThirdPartyUser claim");
+
+      // the user can be cleanly re-onboarded, possibly by a different custodian
+      await onboard(user.publicKey, custodianB);
+      const claim = await ctx.program.account.thirdPartyUser.fetch(thirdPartyUserPda(user.publicKey));
+      assert.strictEqual(claim.agent.toString(), custodianB.publicKey.toString());
+    });
+
+    // Agent release: TruFin can force-release any custodian's claim
+    it("A regular agent can force-release any custodian's user claim", async () => {
+      await onboard(user.publicKey, custodian);
+
+      const stranger = ctx.createUser();
+      await expectError(
+        ctx.program.methods
+          .agentReleaseThirdPartyUser(user.publicKey)
+          .accountsPartial({ signer: stranger.publicKey })
+          .signers([stranger])
+          .rpc(),
+        "AccountNotInitialized"
+      );
+
+      // a regular TruFin agent releases the claim regardless of the owning custodian
+      const sig = await ctx.program.methods.agentReleaseThirdPartyUser(user.publicKey).rpc();
+      await assertEvent(ctx.program, sig, "thirdPartyUserReleased", { user: user.publicKey, agent: custodian.publicKey });
+      await assertAccountClosed(ctx.program.account.thirdPartyUser.fetch(thirdPartyUserPda(user.publicKey)), "ThirdPartyUser claim");
+    });
   });
 });

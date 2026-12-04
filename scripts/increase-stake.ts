@@ -2,7 +2,13 @@ import * as anchor from "@coral-xyz/anchor";
 import { AnchorProvider, BN, Program, Wallet } from "@coral-xyz/anchor";
 import { Keypair, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
 import * as fs from "fs";
-import { getStakePool, getValidatorStakeInfo, randomStakeSeed, transientStakeSeedFor } from "../tests/helpers";
+import {
+  depositToValidatorSeed,
+  findValidatorStakeAccount,
+  getStakePool,
+  randomStakeSeed,
+  recordedValidatorSeed,
+} from "../tests/helpers";
 import { getConnection, getStakePoolAccount, getStakePoolProgramId, getStakerProgramId, parseU64Arg } from "./utils";
 
 // Get the Solana connection
@@ -26,7 +32,7 @@ const provider = new AnchorProvider(connection, new Wallet(owner_keypair), { com
 anchor.setProvider(provider);
 
 // A script to increase the additional stake of a validator
-// usage: yarn increase-stake <validator> <amount> [ephemeral_seed] [transient_seed]
+// usage: just increase-stake <validator> <amount> [ephemeral_seed] [transient_seed]
 // The optional ephemeral_seed lets the operator route around a poisoned ephemeral PDA;
 // when omitted a fresh random seed is used.
 // The optional transient_seed overrides the seed derived from the validator list: the
@@ -34,20 +40,20 @@ anchor.setProvider(provider);
 // otherwise a fresh random seed. Pass it explicitly only to address a specific transient PDA.
 // It is positional, so it can only follow an ephemeral_seed: pass "" there to keep a fresh
 // random ephemeral seed rather than making one up, e.g.
-//   yarn increase-stake <validator> <amount> "" <transient_seed>
+//   just increase-stake <validator> <amount> "" <transient_seed>
 async function main() {
 
   // parse arguments
   const args = process.argv.slice(2);
   const validatorVoteAccount = args.length >= 2 && new PublicKey(args[0])
   if (!validatorVoteAccount) {
-    console.error("Usage: yarn increase-stake <validator> <amount> [ephemeral_seed] [transient_seed]");
+    console.error("Usage: just increase-stake <validator> <amount> [ephemeral_seed] [transient_seed]");
     process.exit(1);
   }
 
   const increaseStakeAmount = args.length >= 2 && Number(args[1]) * LAMPORTS_PER_SOL
   if (!increaseStakeAmount) {
-    console.error("Usage: yarn increase-stake <validator> <amount> [ephemeral_seed] [transient_seed]");
+    console.error("Usage: just increase-stake <validator> <amount> [ephemeral_seed] [transient_seed]");
     process.exit(1);
   }
 
@@ -68,13 +74,6 @@ async function main() {
     stake_pool_program_id
   );
 
-  const [validatorStakeAccount] = PublicKey.findProgramAddressSync([
-    validatorVoteAccount.toBuffer(),
-    stake_pool_account.toBuffer(),
-  ],
-  stake_pool_program_id
-  );
-
   // default the ephemeral seed to a fresh random value; an explicit seed can be passed to
   // reuse/route around a specific ephemeral PDA.
   const ephemeralStakeSeed = ephemeralSeedArg ?? randomStakeSeed();
@@ -88,9 +87,22 @@ async function main() {
   );
 
   // the transient seed must be the one recorded in the validator list while transient stake is
-  // in flight, and a fresh random seed otherwise; an explicit seed overrides it
-  const validatorInfo = await getValidatorStakeInfo(connection, stakePool.validatorList, validatorVoteAccount);
-  const transientStakeSeed = transientSeedArg ?? transientStakeSeedFor(validatorInfo);
+  // in flight and not yet mergeable, and a fresh random seed otherwise. A transient from an earlier
+  // epoch that a `no_merge` pool update left unmerged is merged first by an
+  // UpdateValidatorListBalance prepended to the increase (see depositToValidatorSeed). An explicit
+  // seed overrides the choice and prepends nothing.
+  const seedChoice = await depositToValidatorSeed(
+    connection, validatorVoteAccount, stake_pool_account, poolWithdrawAuthority, stakePool.validatorList,
+    stakePool.reserveStake, stake_pool_program_id
+  );
+  const validatorStakeAccount = findValidatorStakeAccount(
+    validatorVoteAccount, stake_pool_account, recordedValidatorSeed(seedChoice.info), stake_pool_program_id
+  );
+  const transientStakeSeed = transientSeedArg ?? seedChoice.transientStakeSeed;
+  const prepend = transientSeedArg ? [] : seedChoice.prepend;
+  if (prepend.length > 0) {
+    console.log("merging the transient stake left over from an earlier epoch before the increase");
+  }
   const [transientStakeAccount] = PublicKey.findProgramAddressSync(
     [
       Buffer.from("transient"),
@@ -123,6 +135,7 @@ async function main() {
       transientStakeAccount: transientStakeAccount,
       ephemeralStakeAccount: ephemeralStakeAccount,
     })
+    .preInstructions(prepend)
     .signers([stake_manager_keypair])
     .rpc();
 

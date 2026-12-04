@@ -3,13 +3,13 @@ import { bs58 } from "@coral-xyz/anchor/dist/cjs/utils/bytes";
 import { Keypair } from "@solana/web3.js";
 
 // A script to encode in Base58 a keypair file
-// usage: yarn encode-keypair <keypair_path>
+// usage: just encode-keypair <keypair_path>
 
 // parse arguments
 const args = process.argv.slice(2);
 const keypair_path = args.length === 1 && args[0]
 if (!keypair_path) {
-    console.error("Usage: yarn encode-keypair <keypair_path>");
+    console.error("Usage: just encode-keypair <keypair_path>");
     process.exit(1);
 }
 

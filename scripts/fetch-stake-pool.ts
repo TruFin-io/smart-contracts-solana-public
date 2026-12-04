@@ -9,7 +9,7 @@ const connection = getConnection();
 const stake_pool_account = new PublicKey(getStakePoolAccount());
 
 // A script to fetch the stake pool info
-// usage: yarn fetch-stake-pool
+// usage: just fetch-stake-pool
 async function main() {
     const stakePool = await getStakePool(connection, stake_pool_account);
 

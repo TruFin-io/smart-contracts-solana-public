@@ -19,13 +19,13 @@ const provider = new AnchorProvider(
 );
 
 // A script to check if a user is an agent
-// usage: yarn is-agent <user_address>
+// usage: just is-agent <user_address>
 async function main() {
   // parse arguments
   const args = process.argv.slice(2);
   const user = args.length === 1 && new PublicKey(args[0])
   if (!user) {
-    console.error("Usage: yarn is-agent <user_address>");
+    console.error("Usage: just is-agent <user_address>");
     process.exit(1);
   }
 

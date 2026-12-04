@@ -4,8 +4,15 @@ import { getAssociatedTokenAddress, TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, StakeProgram, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
 import * as fs from "fs";
 import * as os from "os";
-import { decodeValidatorListAccount, findValidatorStakeInfo, getStakePool, recordedTransientStakeSeed } from "../tests/helpers";
-import { StakePool } from "../tests/stake_pool/types";
+import {
+  decodeValidatorListAccount,
+  findValidatorStakeAccount,
+  findValidatorStakeInfo,
+  getStakePool,
+  recordedTransientStakeSeed,
+  recordedValidatorSeed,
+} from "../tests/helpers";
+import { StakePool, StakeStatus } from "../tests/stake_pool/types";
 import { getConnection, getStakePoolAccount, getStakePoolProgramId } from "./utils";
 
 // Get the Solana connection
@@ -24,8 +31,8 @@ const provider = new AnchorProvider(connection, new Wallet(owner_keypair), { com
 anchor.setProvider(provider);
 
 // A script to withdraw staked SOL from a validator or the pool reserve account.
-// usage: yarn withdraw-stake <user_name> <amount> <validator>
-//   e.g. yarn withdraw-stake carlo 1 FwR3PbjS5iyqzLiLugrBqKSa5EKZ4vK9SKs7eQXtT59f
+// usage: just withdraw-stake <user_name> <amount> <validator>
+//   e.g. just withdraw-stake carlo 1 FwR3PbjS5iyqzLiLugrBqKSa5EKZ4vK9SKs7eQXtT59f
 // Args:
 // <user_name> : name of the user json keypair file in the user home dir (e.g. ~/.config/solana/carlo.json)
 // <amount> : the amount of SOL to withdraw
@@ -38,20 +45,20 @@ async function main() {
 
   const username = args.length === 3 && args[0];
   if (!username) {
-    console.error("Usage: yarn withdraw-stake <user_name> <amount> <validator>");
+    console.error("Usage: just withdraw-stake <user_name> <amount> <validator>");
     process.exit(1);
   }
 
   // the TruSOL amount to withdraw
   const truSolWithdrawAmount = args.length === 3 && new BN(Number(args[1]) * LAMPORTS_PER_SOL);
   if (!truSolWithdrawAmount) {
-    console.error("Usage: yarn withdraw-stake <user_name> <amount> <validator>");
+    console.error("Usage: just withdraw-stake <user_name> <amount> <validator>");
     process.exit(1);
   }
 
   const validatorVoteAccount = args.length === 3 && new PublicKey(args[2])
   if (!validatorVoteAccount) {
-    console.error("Usage: yarn withdraw-stake <user_name> <amount> <validator>");
+    console.error("Usage: just withdraw-stake <user_name> <amount> <validator>");
     process.exit(1);
   }
 
@@ -78,7 +85,7 @@ async function main() {
 
   // check that the expected SOL is above the minimum withdrawal amount required by the new stake account
   // that will be created to receive the withdrawn stake
-  const minLamportsOnStakeAccount = await getMinLamportsOnStakeAccount(connection);
+  const { required: minLamportsOnStakeAccount } = await getStakeAccountMinimums(connection, stakePool);
   
   // withdrawal fees as a percentage
   const feePrecision = 1e4;
@@ -215,9 +222,15 @@ async function main() {
 
 // Given a validatorVoteAccount, determines what stake account should be used in the WithdrawStake instruction to split the stake.
 // Returns the stake account to split, or undefined if no suitable account is found.
-// Depending on the balance of the stake accounts in the pool, the account returned can be an active stake account, a transient stake account, or the pool reserve account.
-// The user can withdraw from a transient account only if the active stake accounts for all validators are at minimum balance.
-// The user can withdraw from the reserve account only if all active stake accounts and transient accounts are at minimum balance.
+//
+// Mirrors the source selection of the Stake Pool Program's WithdrawStake (program v2.2.0, `process_withdraw_stake`):
+//  - while any validator has withdrawable active stake, the split comes from a validator's active stake account,
+//    which must keep the required minimum;
+//  - otherwise, while any validator has withdrawable transient stake, or this validator has transient stake at all,
+//    from this validator's transient stake account, which must keep the required minimum;
+//  - otherwise from the pool reserve (the pool would also let a validator account be taken whole, which this script does not do).
+// A validator has withdrawable stake when its active (or transient) lamports exceed the `withdrawable` minimum, see
+// getStakeAccountMinimums.
 async function getStakeAccountToSplit(
   connection: Connection,
   stakePool: StakePool,
@@ -228,18 +241,14 @@ async function getStakeAccountToSplit(
   sharePrice: number
 ): Promise<PublicKey | undefined> {
 
-  const [validatorStakeAccount] = PublicKey.findProgramAddressSync(
-    [
-      validatorVoteAccount.toBuffer(),
-      stake_pool_account.toBuffer(),
-    ],
-    stake_pool_program_id
+  // the stake accounts are the ones the validator list's seeds name, not seed 0
+  const validators = await decodeValidatorListAccount(connection, stakePool.validatorList);
+  const validatorInfo = findValidatorStakeInfo(validators, validatorVoteAccount);
+  const validatorStakeAccount = findValidatorStakeAccount(
+    validatorVoteAccount, stake_pool_account, recordedValidatorSeed(validatorInfo), stake_pool_program_id
   );
   console.log("Validator stake account:", validatorStakeAccount.toBase58());
 
-  // the transient account in flight is the one recorded in the validator list, not seed 0
-  const validators = await decodeValidatorListAccount(connection, stakePool.validatorList);
-  const validatorInfo = findValidatorStakeInfo(validators, validatorVoteAccount);
   const transientStakeSeed = recordedTransientStakeSeed(validatorInfo);
   const [transientStakeAccount] = PublicKey.findProgramAddressSync(
     [
@@ -252,86 +261,91 @@ async function getStakeAccountToSplit(
   );
   console.log("Transient stake account:", transientStakeAccount.toBase58(), "transientStakeSeed:", transientStakeSeed.toString());
 
-  const stakeAccountBalance = await connection.getBalance(validatorStakeAccount);
-  const minLamportsOnStakeAccount = await getMinLamportsOnStakeAccount(connection);
-  if (expectedSOL <= stakeAccountBalance - minLamportsOnStakeAccount ) {
-    console.log("Withdrawing from validator stake account:", validatorStakeAccount.toBase58());
-    console.log("Validator stake account has sufficient balance to withdraw. expectedSOL: ", expectedSOL, "stakeAccountBalance:", stakeAccountBalance, "minLamportsOnStakeAccount:", minLamportsOnStakeAccount);
-    return validatorStakeAccount;
-  }
+  const { required, withdrawable } = await getStakeAccountMinimums(connection, stakePool);
+  const isActive = (validator) => validator.status === StakeStatus.Active;
+  const withdrawableActive = validators.validators.filter(
+    (validator) => isActive(validator) && Number(validator.active_stake_lamports) > withdrawable
+  );
+  const withdrawableTransient = validators.validators.filter(
+    (validator) => isActive(validator) && Number(validator.transient_stake_lamports) > withdrawable
+  );
 
-  if (stakeAccountBalance > minLamportsOnStakeAccount) {
-    const availableToWithdraw = stakeAccountBalance - minLamportsOnStakeAccount;
-    const withdrawFee = Number(stakePool.stakeWithdrawalFee.numerator) / Number(stakePool.stakeWithdrawalFee.denominator)
-    const maxTruSol = Math.round(availableToWithdraw * (1 + withdrawFee) / sharePrice);
+  if (withdrawableActive.length > 0) {
+    // the pool splits a validator's active stake account, which must keep the required minimum
+    const stakeAccountBalance = await connection.getBalance(validatorStakeAccount);
+    const availableToWithdraw = stakeAccountBalance - required;
+    if (expectedSOL <= availableToWithdraw) {
+      console.log("Withdrawing from validator stake account:", validatorStakeAccount.toBase58());
+      console.log("Validator stake account has sufficient balance to withdraw. expectedSOL:", expectedSOL, "stakeAccountBalance:", stakeAccountBalance, "required:", required);
+      return validatorStakeAccount;
+    }
 
-    // log some withdrawal information about from this validator
-    console.log("Selected validator stake account has active balance that needs to be withdrawn first.");
-    console.log("stakeAccountBalance:", stakeAccountBalance, "availableToWithdraw:", availableToWithdraw, "expectedSOL: ", expectedSOL, "minLamportsOnStakeAccount:", minLamportsOnStakeAccount);
-    console.log(`Uer max Withdraw: ${maxTruSol} TruSOL (${availableToWithdraw} SOL + ${withdrawFee}% withdraw fee)`);
-    return validatorStakeAccount
-  }
+    if (availableToWithdraw > 0) {
+      const withdrawFee = Number(stakePool.stakeWithdrawalFee.numerator) / Number(stakePool.stakeWithdrawalFee.denominator);
+      const maxTruSol = Math.round(availableToWithdraw * (1 + withdrawFee) / sharePrice);
 
-  // find validators with active stake above min stake account balance
-  const validatorsWithStake = validators.validators.filter((validator) => {
-    return Number(validator.active_stake_lamports) > minLamportsOnStakeAccount;
-  });
+      // log some withdrawal information about this validator
+      console.log("Selected validator stake account has less withdrawable stake than requested.");
+      console.log("stakeAccountBalance:", stakeAccountBalance, "availableToWithdraw:", availableToWithdraw, "expectedSOL:", expectedSOL, "required:", required);
+      console.log(`User max withdraw: ${maxTruSol} TruSOL (${availableToWithdraw} lamports + ${withdrawFee * 100}% withdraw fee)`);
+      return validatorStakeAccount;
+    }
 
-  // if any validators have active stake to withdraw return no account to split
-  if (validatorsWithStake.length > 0) {
-    console.log("Found validators with active stake. Withdraw from these validators first.");
-    validatorsWithStake.forEach((validator) => {
+    // the pool insists on an active stake account while any validator has withdrawable active stake
+    console.log("Found validators with withdrawable active stake. Withdraw from these validators first.");
+    withdrawableActive.forEach((validator) => {
       console.log(`- validator: ${validator.vote_account_address.toBase58()} stake account: ${validator.active_stake_lamports} lamports`);
     });
     return undefined;
   }
 
-  console.log("All stake accounts are at minimum balance.");
+  console.log("No validator holds withdrawable active stake.");
 
-  // check if the transient account has sufficient balance and if so return it
-  const transientAccountBalance = await connection.getBalance(transientStakeAccount);
-  if (expectedSOL <= transientAccountBalance - minLamportsOnStakeAccount) {
-    console.log("Withdrawing from transient stake account:", transientStakeAccount.toBase58());
-    return transientStakeAccount;
-  }
+  if (withdrawableTransient.length > 0 || Number(validatorInfo.transient_stake_lamports) > 0) {
+    // the pool only splits this validator's transient stake account now, which must keep the required minimum
+    const transientAccountBalance = await connection.getBalance(transientStakeAccount);
+    if (expectedSOL <= transientAccountBalance - required) {
+      console.log("Withdrawing from transient stake account:", transientStakeAccount.toBase58());
+      return transientStakeAccount;
+    }
 
-  // find validators with transient stake
-  const validatorsWithTransientStake = validators.validators.filter((validator) => {
-    return Number(validator.transient_stake_lamports) > minLamportsOnStakeAccount;
-  });
-
-  if (validatorsWithTransientStake.length > 0) {
-    console.log("Found validators with transient stake. Withdraw from these validators first.");
-    validatorsWithTransientStake.forEach((validator) => {
+    console.log("Found validators with withdrawable transient stake. Withdraw from these validators first.");
+    withdrawableTransient.forEach((validator) => {
       console.log(`- validator: ${validator.vote_account_address.toBase58()} transient stake account: ${validator.transient_stake_lamports} lamports`);
     });
     return undefined;
   }
 
-  console.log("All transient accounts are at minimum balance.");
+  console.log("No validator holds withdrawable transient stake.");
 
-  // if all stake and transient account are at min balance try to withdraw from the reserve account
-  console.log("Trying to withdraw from the resere account.", stakePool.reserveStake.toBase58());
+  // with no withdrawable stake on any validator the pool lets the withdrawal come out of the reserve
+  console.log("Withdrawing from the reserve account:", stakePool.reserveStake.toBase58());
   return stakePool.reserveStake;
 }
 
-// Returns the minimum amount of lamports required in a stake account for the current network.
-// Currently 1002282880 lamports in testnet, 3282880 lamports in devnet and mainnet
-async function getMinLamportsOnStakeAccount(connection: Connection): Promise<number> {
+// The stake account minimums the Stake Pool Program applies to WithdrawStake, in lamports:
+//  - `required`: rent + max(minimum delegation, MINIMUM_ACTIVE_STAKE), what a validator or transient stake account must keep
+//    after a split, and the least a withdrawal can be worth for the new stake account to meet the minimum delegation;
+//  - `withdrawable`: required + minimum delegation + lamports per pool token. A validator holding more than this still has
+//    withdrawable stake (program v2.2.0: the extra minimum delegation lets a split leave both halves at the minimum;
+//    v2.1.0 had no such term).
+// The minimum delegation is 1 SOL on mainnet and devnet under the Core BPF stake program.
+async function getStakeAccountMinimums(connection: Connection, stakePool: StakePool): Promise<{ required: number; withdrawable: number }> {
 
   // Minimum amount of staked lamports required in a validator stake account to allow for merges
   // without a mismatch on credits observed
   const MINIMUM_ACTIVE_STAKE = 1_000_000;
 
-  // Stake minimum delegation, currently 1 SOL in testnet, 1 lamport in devnet and mainnet
-  const stakeMinDelegation = await connection.getStakeMinimumDelegation();
-
-  // The minimum delegation must be at least the minimum active stake
-  const minDelegation = Math.max(stakeMinDelegation.value, MINIMUM_ACTIVE_STAKE);
+  const stakeMinDelegation = (await connection.getStakeMinimumDelegation()).value;
   const stakeAccountRent = await connection.getMinimumBalanceForRentExemption(StakeProgram.space);
+  const required = stakeAccountRent + Math.max(stakeMinDelegation, MINIMUM_ACTIVE_STAKE);
 
-  // The minimum balance required in a stake account is the minimum delegation plus rent
-  return minDelegation + stakeAccountRent;
+  // the pool's lamports per pool token, rounded up, is the tolerance SPL adds to the withdrawable minimum
+  const totalLamports = BigInt(stakePool.totalLamports.toString());
+  const poolTokenSupply = BigInt(stakePool.poolTokenSupply.toString());
+  const lamportsPerPoolToken = Number((totalLamports + poolTokenSupply - 1n) / poolTokenSupply);
+
+  return { required, withdrawable: required + stakeMinDelegation + lamportsPerPoolToken };
 }
 
 // Run the main function

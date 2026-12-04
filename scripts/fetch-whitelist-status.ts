@@ -22,14 +22,14 @@ const provider = new AnchorProvider(
 );
 
 /// A script to fetch the whitelist status of a user
-// usage: yarn fetch-whitelist-status <user_address>
+// usage: just fetch-whitelist-status <user_address>
 async function main() {
 
     // parse arguments
     const args = process.argv.slice(2);
     const user = args.length === 1 && new PublicKey(args[0])
     if (!user) {
-      console.error("Usage: yarn is-agent <user_address>");
+      console.error("Usage: just is-agent <user_address>");
       process.exit(1);
     }
 

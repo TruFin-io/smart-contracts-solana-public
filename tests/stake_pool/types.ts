@@ -132,25 +132,6 @@ export class InitializeData {
   }
 }
 
-export class increaseAdditionalValidatorStakeData {
-  instruction: number;
-  lamports: bigint;
-  transientStakeSeed: bigint;
-  ephemeralStakeSeed: bigint;
-
-  constructor(fields: {
-    instruction: number;
-    lamports: bigint;
-    transientStakeSeed: bigint;
-    ephemeralStakeSeed: bigint;
-  }) {
-    this.instruction = fields.instruction;
-    this.lamports = fields.lamports;
-    this.transientStakeSeed = fields.transientStakeSeed;
-    this.ephemeralStakeSeed = fields.ephemeralStakeSeed;
-  }
-}
-
 export class Fee {
   numerator: bigint;
   denominator: bigint;
@@ -304,22 +285,6 @@ export const InitializeSchema = new Map<Function, any>([
       fields: [
         ["denominator", "u64"],
         ["numerator", "u64"],
-      ],
-    },
-  ],
-]);
-
-// Borsh Schema for the Initialize instruction
-export const IncreaseStakeSchema = new Map<Function, any>([
-  [
-    increaseAdditionalValidatorStakeData,
-    {
-      kind: "struct",
-      fields: [
-        ["instruction", "u8"],
-        ["lamports", "u64"],
-        ["transientStakeSeed", "u64"],
-        ["ephemeralStakeSeed", "u64"],
       ],
     },
   ],

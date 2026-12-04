@@ -27,8 +27,8 @@ anchor.setProvider(provider);
 // A script to deposit SOL into the pool reserve account.
 // If the user does not have a TruSOL associated token account, it will be created.
 //
-// usage: yarn deposit <user_name> <amount>
-//   e.g. yarn deposit carlo 1
+// usage: just deposit <user_name> <amount>
+//   e.g. just deposit carlo 1
 // Args:
 // <user_name> : name of the user json keypair file in the user home dir (e.g. ~/.config/solana/carlo.json)
 // <amount> : the amount of SOL to deposit
@@ -39,13 +39,13 @@ async function main() {
 
   const username = args.length === 2 && args[0];
   if (!username) {
-    console.error("Usage: yarn deposit <user_name> <amount>");
+    console.error("Usage: just deposit <user_name> <amount>");
     process.exit(1);
   }
 
   const depositAmount = args.length === 2 && new BN(Number(args[1]) * LAMPORTS_PER_SOL);
   if (!depositAmount) {
-    console.error("Usage: yarn deposit <user_name>  <amount>");
+    console.error("Usage: just deposit <user_name>  <amount>");
     process.exit(1);
   }
 
@@ -112,6 +112,7 @@ async function main() {
       poolMint: stakePool.poolMint,
       referralFeeTokenAccount: stakePool.managerFeeAccount,
       tokenProgram: TOKEN_PROGRAM_ID,
+      validatorList: stakePool.validatorList,
       stakerProgram: program.programId,
       systemProgram: SystemProgram.programId,
     })
